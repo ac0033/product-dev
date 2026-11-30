@@ -292,3 +292,19 @@ test('R4-7 一轮通过的口径：没有 fail 登记，且同一 headSha 上代
   assert.equal(table.status, 0, table.stderr);
   assert.ok(table.stdout.includes('一轮通过'), table.stdout);
 });
+
+test('F7 指标与轮次引擎同口径：outOfBand 的越权登记不计入失败轮次、不决定“第一轮”，也不拿它的数据副本数漏检；越权次数单列', async () => {
+  const { collectMetrics } = await import('../gate/review-metrics.mjs');
+  const { commonDir } = repo();
+  writeLog(commonDir, 9001, [
+    rec({ verdict: 'fail', headSha: sha('1'), at: ago(9), outOfBand: true, data: dataFile(['原先漏检']) }),
+    rec({ verdict: 'fail', headSha: sha('2'), at: ago(8), outOfBand: false }),
+    rec({ verdict: 'fail', headSha: sha('3'), at: ago(7), outOfBand: true, data: dataFile(['原先漏检', '原先漏检']) }),
+    rec({ verdict: 'fail', headSha: sha('4'), at: ago(6), data: dataFile(['原先漏检']) }),
+  ]);
+  const { prs } = split(collectMetrics({ commonDir, now: NOW, sinceDays: null }));
+  assert.equal(prs[0].rounds, 2, '只有 2、4 两个提交上的有效失败登记算轮次');
+  assert.equal(prs[0].missedLater, 1, '第一个有效轮次之后的有效登记里只有提交 4 的 1 条漏检');
+  assert.equal(prs[0].outOfBand, 2);
+  assert.deepEqual(prs[0].dataMissing, []);
+});

@@ -1,5 +1,7 @@
 // 只读汇总各 PR 的复审登记。collectMetrics 返回 prs、summary、badLines 和 skippedDirs。
-// 每个 PR 含 pr、rounds、missedLater、accepts、closes、lastAt、dataMissing；占比以 0 到 1 表示。
+// 每个 PR 含 pr、rounds、missedLater、accepts、closes、outOfBand、lastAt、dataMissing；占比以 0 到 1 表示。
+// rounds 是“登记过 fail 的不同提交数”，不含 outOfBand 为 true 的越权登记（没有这个字段的 0.10.1 之前的记录照常计入）。它不是复审轮次引擎的轮次：
+// 最后一轮重新绑定到更早失败过的提交时，该提交只算一次（引擎会把它另计为最后一轮）；这里衡量的是出过多少个不同的失败提交。
 // firstPassRate 是一轮通过的 PR 占比：没有任何不通过登记，且同一个被审提交上代码复审为 pass 或 accept、一致性审为 pass、defer 或 accept。
 // unavailable 单列没有 log.jsonl、读不出或只有坏行的 PR（{ pr, reason }），它们不计入 prs 和汇总，其他 PR 照常统计。
 import fs from 'node:fs';
@@ -31,11 +33,16 @@ function readLog(log, pr, badLines) {
 
 function summarizePr(pr, records, lastAt) {
   const failedHeads = new Set();
-  const row = { pr, rounds: 0, missedLater: 0, accepts: 0, closes: 0, lastAt, dataMissing: [] };
+  const row = { pr, rounds: 0, missedLater: 0, accepts: 0, closes: 0, outOfBand: 0, lastAt, dataMissing: [] };
   let firstHead;
   for (const r of records) {
     if (r.kind === 'close') row.closes++;
     if (r.verdict === 'accept') row.accepts++;
+    // 经用户决定才登记的越权登记不计入轮次（与 review-rounds.mjs 的 roundState 同口径），也不决定哪一轮是第一轮；次数单列
+    if (r.outOfBand === true) {
+      row.outOfBand++;
+      continue;
+    }
     if (r.verdict !== 'fail') continue;
     failedHeads.add(r.headSha);
     firstHead ??= r.headSha;

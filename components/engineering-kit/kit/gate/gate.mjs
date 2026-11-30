@@ -26,7 +26,7 @@ import path from 'node:path';
 import { checkAssertions, testCaseHintMessages } from './check-assertions.mjs';
 import { checkComments } from './check-comments.mjs';
 import { checkTestFirst } from './check-test-first.mjs';
-import { recordTests } from './test-ledger.mjs';
+import { UNKNOWN_FILE, collectReports, recordTests, snapshotConfiguredReports } from './test-ledger.mjs';
 import {
   ALWAYS_IN_SCOPE,
   DEPENDENCY_FILES,
@@ -150,18 +150,32 @@ function planAffected(root, config, { files, hash, baseRev, digest, force }) {
 
 /**
  * 运行测试命令（一条或多条，按顺序，遇到失败即停）。返回 { status, log }：status 为第一条失败命令的退出码，全过为 0。
- * 多条命令时日志里每段前面写明分组名和命令。
+ * 多条命令时日志里每段前面写明分组名和命令。batches 是每条命令结束时各自采集的 JUnit 报告和退出码：
+ * 各分组写同一个报告路径时，后面的分组不会盖掉前面分组的用例。
  */
 function runCommands(root, config, commands) {
   const env = { ...process.env, ...config.testEnv };
   let log = '';
+  const batches = [];
   for (const { name, command } of commands) {
+    const before = snapshot(root, config);
     const r = spawnSync(command, { cwd: root, shell: true, encoding: 'utf8', env, maxBuffer: 256 * 1024 * 1024 });
     if (name) log += `== 分组 ${name}：${command} ==\n`;
     log += `${r.stdout || ''}${r.stderr || ''}`;
-    if (r.status !== 0) return { status: r.status, log };
+    batches.push({ exitCode: r.status, reports: collect(root, config, before) });
+    if (r.status !== 0) return { status: r.status, log, batches };
   }
-  return { status: 0, log };
+  return { status: 0, log, batches };
+}
+
+/** 命令运行前报告的标记；取不到时返回 null（基线不可用，命令后不猜归属，台账记命令级）。 */
+function snapshot(root, config) {
+  try { return snapshotConfiguredReports(root, config); } catch { return null; }
+}
+
+/** 采集这条命令运行期间新写出或改写的报告（与命令前标记不同的）；采集出错不影响测试结论（台账降级为命令级记录）。 */
+function collect(root, config, before) {
+  try { return collectReports(root, config, before); } catch (error) { return [{ path: '（采集报告）', error: error.code ?? error.message }]; }
 }
 
 /**
@@ -314,9 +328,10 @@ function runChecks({ root, config, affected = false, force = false, full = false
       messages.push('测试台账：测试运行期间代码发生了变化，本次不记台账');
     } else {
       try {
-        const entries = recordTests({ root, config, startedAt, exitCode: r.status, mode: plan.mode, changed: plan.changed ?? changed, commit: startCommit });
-        const filesCount = entries.filter((e) => e.file !== null).length;
-        messages.push(`测试台账：新增 ${entries.length} 条（文件级 ${filesCount}、命令级 ${entries.length - filesCount}）`);
+        const entries = recordTests({ root, config, startedAt, exitCode: r.status, mode: plan.mode, changed: plan.changed ?? changed, commit: startCommit, batches: r.batches });
+        const filesCount = entries.filter((e) => e.file !== null && e.file !== UNKNOWN_FILE).length;
+        const unattributed = entries.filter((e) => e.file === UNKNOWN_FILE).length;
+        messages.push(`测试台账：新增 ${entries.length} 条（文件级 ${filesCount}${unattributed ? `、未归属 ${unattributed}` : ''}、命令级 ${entries.length - filesCount - unattributed}）`);
       } catch (error) {
         messages.push(`警告：测试台账没写进去：${error.message}`);
       }

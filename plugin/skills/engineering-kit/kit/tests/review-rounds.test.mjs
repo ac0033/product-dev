@@ -838,3 +838,28 @@ test('M5 roundState：最后一轮已绑定之后，升级前在更早提交上�
   assert.match(RR.replayNote(s), /重放/);
   assert.equal(RR.replayNote(rs([...roundHigh(A)])), null, '没有重放时不提示');
 });
+
+// ---------- 0.11.0 复审问题的回归（dsh 同步 0.7.0 时 Codex 复审查出） ----------
+
+test('F8 最后一轮绑定到更早失败过的提交：常规轮次的证据不被最后一轮的登记改写（一致性审 M1）', () => {
+  // 第 1 轮 A、第 2 轮 B 都是 H1+M1（数量不变，不是系统性）；收齐后回到 A 做最后一轮，代码复审只剩 M2
+  const s = rs([...roundHigh(A), ...roundHigh(B), fail('code', A, [f('M2')]), pass('consistency', A)]);
+  assert.deepEqual(s.rounds[0].counts, { high: 1, medium: 1 }, '第 1 轮仍是自己的证据');
+  assert.deepEqual(s.rounds[1].counts, { high: 1, medium: 1 });
+  assert.equal(s.finalHead, A);
+  assert.equal(s.rounds.length, 3);
+  assert.equal(s.rounds[2].head, A);
+  assert.deepEqual(s.rounds[2].counts, { high: 0, medium: 1 });
+  assert.equal(s.phase, 'close-only');
+});
+
+test('F9 旧格式（0.10.0）风险登记行里的 fixedIn 有重复路径时仍认作旧格式，不当成坏行', () => {
+  const legacy = { pr: '3', commit: A, round: 1, kind: 'code', id: 'M5', severity: 'medium', location: 'src/x.ts:1', problem: '原文', reason: '理由', fix: '改法', status: '已修、未再复审', fixedIn: ['src/a.ts', 'src/a.ts'] };
+  const r = parseRiskRegister(JSON.stringify(legacy));
+  assert.deepEqual(r.problems, []);
+  assert.equal(r.entries.length, 1);
+  assert.equal(r.entries[0].legacy, true);
+  const bad = parseRiskRegister(JSON.stringify({ ...legacy, fixedIn: ['../x'] }));
+  assert.equal(bad.entries.length, 0, '路径本身不合法仍是坏行');
+  assert.equal(bad.problems.length, 1);
+});
