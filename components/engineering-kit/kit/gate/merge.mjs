@@ -10,12 +10,12 @@
 // gh pr merge --match-head-commit（核对之后再有人推送，GitHub 会拒绝合并），默认 squash 并删除远端分支。
 // 任一项不满足就逐条列出原因、以 1 退出、不合并；gh 不存在或调用失败同样报错退出。
 // --wait-ci 在 PR 锁外等 CI；--update 核对抓取的仓库和目标分支、绑定预期头更新，按每轮抓取的主干策略等 CI，
-// 最多三轮；最终在 PR 锁内复核队列已确认的目标分支与提交。
+// 仓库地址无法解析时记录未核验的原因。队列最多三轮；最终在 PR 锁内复核队列已确认的目标分支与提交。
 // 用法：node scripts/engineering/gate/merge.mjs <PR> [--method squash|merge|rebase] [--wait-ci[=分钟]] [--update]
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { checkPrClosure, readLog } from './review.mjs';
-import { assertPolicy, CI_POLL_MS, CI_WAIT_DEFAULT_MINUTES, configAtRev, defaultGh, diffNames, draftHint, forkPoint, git, isIgnoredDoc, isMain, loadConfig, parseWaitCi, prLogFile, prNumber, prRecordFile, readPr, repoRoot, resolveBase, reuseChain, runGh, sleepMs, splitRemoteRef, waitForCi, withLock, withPrLock } from './lib.mjs';
+import { assertPolicy, CI_POLL_MS, CI_WAIT_DEFAULT_MINUTES, configAtRev, defaultGh, diffNames, draftHint, forkPoint, git, isIgnoredDoc, isMain, loadConfig, monotonicMs, parseWaitCi, prLogFile, prNumber, prRecordFile, readPr, repoRoot, resolveBase, reuseChain, runGh, sleepMs, splitRemoteRef, waitForCi, withLock, withPrLock } from './lib.mjs';
 
 /** 允许的合并方式（对应 gh pr merge 的 --squash、--merge、--rebase）。 */
 const METHODS = ['squash', 'merge', 'rebase'];
@@ -218,16 +218,24 @@ function updatedHead({ root, pr, gh, sleep, now, pollMs }, oldHead) {
 /** 从 GitHub PR 或远端地址取小写的 owner/repo，本地路径与其他主机返回 null。 */
 function githubRepo(address) {
   if (!address) return null;
-  const scp = /^git@github\.com:(.+)$/i.exec(address);
+  const scp = /^git@(?:ssh\.)?github\.com:(.+)$/i.exec(address);
   let repoPath = scp?.[1];
   if (!scp) {
     if (!URL.canParse(address)) return null;
     const url = new URL(address);
-    if (url.hostname.toLowerCase() !== 'github.com' || !['https:', 'ssh:'].includes(url.protocol)) return null;
+    if (!['github.com', 'ssh.github.com'].includes(url.hostname.toLowerCase()) || !['https:', 'ssh:'].includes(url.protocol)) return null;
     repoPath = url.pathname.slice(1);
   }
   const match = /^([\w.-]+)\/([\w.-]+)(?:\/pull\/\d+)?\/?$/i.exec(repoPath);
   return match ? `${match[1]}/${match[2].replace(/\.git$/i, '')}`.toLowerCase() : null;
+}
+
+/** 在队列说明里显示地址；URL 中可能携带凭据，只保留协议、主机与路径。 */
+function displayAddress(address) {
+  if (!address) return '缺失';
+  if (!address.includes('://') || !URL.canParse(address)) return address;
+  const url = new URL(address);
+  return `${url.protocol}//${url.host}${url.pathname}`;
 }
 
 /** 持合并队列锁时抓取两个私有引用，避免其他工作树的 fetch 覆盖比较依据；更新和等 CI 均不持 PR 锁。 */
@@ -242,9 +250,15 @@ function mergeQueued(opts, config, notes) {
   const requireBase = (st) => {
     if (st.baseRef !== branch) throw new Error(`PR 的目标分支是 ${st.baseRef ?? '（未知）'}，与配置的基准分支 ${branch} 不一致，不经队列合并`);
     const prRepo = githubRepo(st.url);
-    if (!prRepo) return;
-    const remoteRepo = githubRepo(run(['remote', 'get-url', remote]));
-    if (remoteRepo && prRepo !== remoteRepo) throw new Error(`PR 属于 ${prRepo}，抓取的远端指向 ${remoteRepo}，不经队列合并`);
+    const remoteUrl = run(['remote', 'get-url', remote]);
+    const remoteRepo = githubRepo(remoteUrl);
+    if (!prRepo || !remoteRepo) {
+      const unknown = [!prRepo && 'PR 地址', !remoteRepo && '抓取远端'].filter(Boolean).join('与');
+      const note = `仓库身份未核验：无法解析${unknown}（PR 地址 ${displayAddress(st.url)}，抓取远端 ${displayAddress(remoteUrl)}）`;
+      if (!notes.includes(note)) notes.push(note);
+    } else if (prRepo !== remoteRepo) {
+      throw new Error(`PR 属于 ${prRepo}，抓取的远端指向 ${remoteRepo}，不经队列合并`);
+    }
   };
   requireBase(readPr(root, pr, gh));
   const ref = 'refs/engineering-gate/merge-queue/' + randomUUID();
@@ -299,7 +313,7 @@ function mergeQueued(opts, config, notes) {
 
 /** 按分钟上限排队、更新及等 CI，最终由 PR 锁内的合并入口复核。所有失败返回 problems；Git、gh 与时钟可注入。 */
 export function mergeWithUpdate({ root, pr, method = 'squash', minutes = CI_WAIT_DEFAULT_MINUTES, gh = defaultGh,
-  git: runGit = git, sleep = sleepMs, now = Date.now, pollMs = CI_POLL_MS }) {
+  git: runGit = git, sleep = sleepMs, now = monotonicMs, pollMs = CI_POLL_MS }) {
   const notes = [];
   try {
     const no = prNumber(pr);
