@@ -15,7 +15,7 @@ export const FLAT_KEYS = [
   'base', 'sourceGlobs', 'testGlobs', 'reviewIgnore', 'commentMode', 'testCommand', 'testEnv',
   'reviewers', 'reviewMinChars', 'reviewSections', 'reviewKeyword', 'lockMaxAgeMinutes', 'reviewFlow', 'testGroups', 'maxReviewRounds', 'requiredChecks',
   'roundClosure', 'riskRegister', 'externalExecutors', 'externalExclude', 'fullTests', 'ciRunner', 'ciFallback', 'ciOs', 'session', 'parallel',
-  'testLayers', 'testReports',
+  'testLayers', 'testReports', 'protectBase',
 ];
 
 /**
@@ -38,6 +38,7 @@ export const DEFAULTS = {
   reviewKeyword: '结论',
   lockMaxAgeMinutes: 90,
   reviewFlow: 'pre-push',
+  protectBase: null,
   testGroups: [],
   testLayers: [],
   testReports: [],
@@ -57,6 +58,11 @@ export const DEFAULTS = {
 
 /** 复审流程的合法取值：pre-push（推送前复审，推送核对只要求代码复审）或 pr（对 PR 最终提交做代码复审与一致性审：复审可以与 CI 并行开始；CI 全部通过后才登记、合并，经 merge.mjs 合并）。 */
 export const REVIEW_FLOWS = ['pre-push', 'pr'];
+
+/** 从生效配置返回是否禁止直推基准分支。未指定时沿用复审流程的默认策略，已展开的配置无需再校验。 */
+export function baseProtected(config) {
+  return config.protectBase ?? (config.reviewFlow === 'pr');
+}
 
 /**
  * 执行位置（modules.gate.fullTests、ciRunner）的合法取值。fullTests：全量测试由谁跑——local（闸门在当前会话所在环境跑，默认）或 ci（交给 CI，闸门只做静态检查）；
@@ -145,6 +151,7 @@ function checkTypes(eff) {
   const at = (k) => `engineering.config.json 的 ${k}`;
   const nonEmpty = (v) => typeof v === 'string' && v.trim() !== '';
   if (!nonEmpty(eff.base)) throw new Error(`${at('modules.gate.base')} 必须是非空字符串（当前 ${JSON.stringify(eff.base)}）`);
+  if (eff.protectBase !== null && typeof eff.protectBase !== 'boolean') throw new Error('engineering.config.json 的 modules.gate.protectBase 必须是布尔值，或不写以沿用复审流程的默认值');
   if (!nonEmpty(eff.testCommand)) throw new Error(`${at('modules.gate.testCommand')} 必须是非空字符串（当前 ${JSON.stringify(eff.testCommand)}）`);
   if (!isObject(eff.testEnv) || !Object.values(eff.testEnv).every((v) => typeof v === 'string')) throw new Error(`${at('modules.gate.testEnv')} 必须是值为字符串的对象（当前 ${JSON.stringify(eff.testEnv)}）`);
   if (typeof eff.lockMaxAgeMinutes !== 'number' || !Number.isFinite(eff.lockMaxAgeMinutes) || eff.lockMaxAgeMinutes <= 0) throw new Error(`${at('modules.gate.lockMaxAgeMinutes')} 必须是正数（当前 ${JSON.stringify(eff.lockMaxAgeMinutes)}）`);
@@ -267,6 +274,7 @@ function expand(raw) {
   if (raw.profile !== 2) throw new Error(`不支持的配置 profile 版本：${raw.profile}（当前只认 2）`);
   const modules = section(raw, 'modules');
   const gate = isObject(modules.gate) ? modules.gate : (modules.gate === undefined ? {} : (() => { throw new Error('engineering.config.json 的 modules.gate 必须是对象'); })());
+  if (gate.protectBase === null) throw new Error('engineering.config.json 的 modules.gate.protectBase 不能写成 null，省略该项即可沿用复审流程的默认值');
   const review = isObject(modules.review) ? modules.review : (modules.review === undefined ? {} : (() => { throw new Error('engineering.config.json 的 modules.review 必须是对象'); })());
   const layout = section(raw, 'layout');
   const hygiene = section(raw, 'hygiene');
@@ -280,6 +288,7 @@ function expand(raw) {
     testEnv: pick(gate, 'testEnv', 'modules.gate'),
     lockMaxAgeMinutes: pick(gate, 'lockMaxAgeMinutes', 'modules.gate'),
     reviewFlow: pick(gate, 'reviewFlow', 'modules.gate'),
+    protectBase: pick(gate, 'protectBase', 'modules.gate'),
     testGroups: pick(gate, 'testGroups', 'modules.gate'),
     testLayers: pick(gate, 'testLayers', 'modules.gate'),
     testReports: pick(gate, 'testReports', 'modules.gate'),
@@ -317,6 +326,7 @@ export function toProfile(flat, { keepZeroMinChars = false } = {}) {
   const { sourceGlobs, testGlobs, stages, topLevelAllowed } = { ...f.layout, sourceGlobs: f.sourceGlobs, testGlobs: f.testGlobs };
   const gate = { base: f.base, testCommand: f.testCommand, testEnv: f.testEnv, lockMaxAgeMinutes: f.lockMaxAgeMinutes, reviewFlow: f.reviewFlow, fullTests: f.fullTests };
   if (f.ciRunner !== null) gate.ciRunner = f.ciRunner;
+  if (f.protectBase !== null) gate.protectBase = f.protectBase;
   if (f.ciFallback !== null) gate.ciFallback = f.ciFallback;
   if (f.testGroups.length > 0) gate.testGroups = f.testGroups;
   if (f.testLayers.length > 0) gate.testLayers = f.testLayers;
@@ -355,6 +365,7 @@ export function toFlat(profile) {
   const eff = normalizeConfig(profile);
   const out = {};
   for (const k of FLAT_KEYS) out[k] = eff[k];
+  if (eff.protectBase === null) delete out.protectBase;
   // 回滚时保留显式配置，未启用收口的旧项目维持原有扁平字段。
   for (const key of ['roundClosure', 'riskRegister']) {
     if (!Object.hasOwn(profile?.modules?.review ?? {}, key) && eff[key] === DEFAULTS[key]) delete out[key];

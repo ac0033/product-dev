@@ -1,0 +1,107 @@
+// 基准分支保护取已提交的策略，并按一次推送的远端目标逐项判定。
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { toProfile } from '../gate/config.mjs';
+import { verifyPush } from '../gate/verify.mjs';
+import { commitAll, git, TEST_CONFIG, tmpRepo, write } from './helpers.mjs';
+
+const zero = '0'.repeat(40);
+
+function setGate(root, gate) {
+  const config = toProfile(TEST_CONFIG);
+  Object.assign(config.modules.gate, gate);
+  write(root, 'engineering.config.json', JSON.stringify(config));
+}
+
+function repo(gate) {
+  const root = tmpRepo();
+  setGate(root, { base: 'main', ...gate });
+  commitAll(root, '基准配置');
+  git(root, ['checkout', '-qb', 'feat']);
+  commitAll(root, '候选提交');
+  return root;
+}
+
+function update(root, target = 'refs/heads/main') {
+  const head = git(root, ['rev-parse', 'HEAD']).trim();
+  const base = git(root, ['rev-parse', 'main']).trim();
+  return `refs/heads/feat ${head} ${target} ${base}\n`;
+}
+
+function deletion(root, target) {
+  const base = git(root, ['rev-parse', 'main']).trim();
+  return `(delete) ${zero} ${target} ${base}\n`;
+}
+
+function blocked(result, branch, cause) {
+  const problem = result.problems.find((p) => p.includes(`不允许直接推送基准分支 ${branch}`));
+  assert.ok(problem, `应指出受保护的 ${branch}，实际问题：${JSON.stringify(result.problems)}`);
+  assert.equal(result.ok, false);
+  assert.match(problem, cause);
+  assert.match(problem, /功能分支.*PR.*merge\.mjs/);
+  assert.match(problem, /PR.*modules\.gate\.protectBase.*false/);
+}
+
+function allowed(result) {
+  assert.deepEqual(result.problems, []);
+  assert.equal(result.ok, true);
+}
+
+test('B8：pr 流程默认拦截对基准分支的更新', () => {
+  const root = repo({ reviewFlow: 'pr' });
+  blocked(verifyPush({ root, stdin: update(root) }), 'main', /复审流程为 pr/);
+});
+
+test('B8：pre-push 流程默认放行对基准分支的更新', () => {
+  const root = repo({ reviewFlow: 'pre-push' });
+  allowed(verifyPush({ root, stdin: update(root) }));
+});
+
+test('B8：显式 true 在 pre-push 流程拦截更新', () => {
+  const root = repo({ reviewFlow: 'pre-push', protectBase: true });
+  blocked(verifyPush({ root, stdin: update(root) }), 'main', /protectBase 已开启/);
+});
+
+test('B8：显式 false 在 pr 流程放行更新', () => {
+  const root = repo({ reviewFlow: 'pr', protectBase: false });
+  allowed(verifyPush({ root, stdin: update(root) }));
+});
+
+test('B8：纯删除批次也逐项检查基准分支', () => {
+  const root = repo({ reviewFlow: 'pr' });
+  const stdin = deletion(root, 'refs/heads/old') + deletion(root, 'refs/heads/main');
+  blocked(verifyPush({ root, stdin }), 'main', /复审流程为 pr/);
+});
+
+for (const [name, ref] of [['同名标签', 'refs/tags/main'], ['其他分支', 'refs/heads/topic/main']]) {
+  test(`B8：保护开启时放行${name}`, () => {
+    const root = repo({ reviewFlow: 'pr' });
+    allowed(verifyPush({ root, stdin: update(root, ref) }));
+  });
+}
+
+test('B8：显式远端基准去掉远端名前缀并保留分支全名', () => {
+  const root = repo({ reviewFlow: 'pr', base: 'origin/release/stable' });
+  git(root, ['update-ref', 'refs/remotes/origin/release/stable', 'main']);
+  blocked(verifyPush({ root, stdin: update(root, 'refs/heads/release/stable') }), 'release/stable', /复审流程为 pr/);
+});
+
+test('B8：auto 取 origin/HEAD 指向的分支', () => {
+  const root = repo({ reviewFlow: 'pr', base: 'auto' });
+  git(root, ['update-ref', 'refs/remotes/origin/trunk', 'main']);
+  git(root, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/trunk']);
+  blocked(verifyPush({ root, stdin: update(root, 'refs/heads/trunk') }), 'trunk', /复审流程为 pr/);
+});
+
+test('B8：auto 解析为空树时放行删除', () => {
+  const root = tmpRepo();
+  setGate(root, { base: 'auto', reviewFlow: 'pr' });
+  allowed(verifyPush({ root, stdin: `(delete) ${zero} refs/heads/main ${'1'.repeat(40)}\n` }));
+});
+
+test('B8：功能分支关闭保护仍按基准提交上的 true 拦截', () => {
+  const root = repo({ reviewFlow: 'pre-push', protectBase: true });
+  setGate(root, { base: 'main', reviewFlow: 'pre-push', protectBase: false });
+  commitAll(root, '分支修改保护设置');
+  blocked(verifyPush({ root, stdin: deletion(root, 'refs/heads/main') }), 'main', /protectBase 已开启/);
+});

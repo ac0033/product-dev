@@ -1,7 +1,7 @@
 name: Plugin checks
 
 # 降低 CI 频率：草稿 PR 不跑（转为可审阅时跑）；只改 docs/ 下 Markdown 的 PR 跳过测试；同一 PR 的新提交取消上一次未完成的运行。
-# 推送到 main、release/** 不设跳过条件，每次合并后全量再跑一次兜底；每次推送各占一个并发组，排队中的运行不会被后一次推送顶掉。
+# 推送到 main 时，只有提交树相同且对应已合并 PR 的 CI 检查全过才跳过测试，其余照常全量。release/** 每次推送均跑全量，每次推送各占一个并发组。
 # 是否只改文档由 changes 作业判断：git diff --no-renames（改名按旧路径删除加新路径新增算）、-z 输出（中文路径不被转义），
 # 用 Node 的 path.matchesGlob 匹配（与工程套件的闸门同一套 glob 语义）；不用 paths-ignore（它对改名只看新路径，大 PR 还有 300 文件的比较上限）。
 # 仓库当前没有必需检查（无分支保护、无 ruleset），被跳过的测试不会拦住合并；日后开分支保护时，加一个始终运行的汇总作业再设必需检查。
@@ -24,9 +24,14 @@ jobs:
   changes:
     name: Changes
     if: github.event.pull_request.draft != true
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
     runs-on: ubuntu-latest
     outputs:
-      code: ${{ steps.diff.outputs.code }}
+      code: ${{ steps.skip.outputs.skip == 'true' && 'false' || steps.diff.outputs.code }}
+      reason: ${{ steps.skip.outputs.reason }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -44,6 +49,15 @@ jobs:
           if [ "$EVENT" != "pull_request" ]; then echo "code=true" >> "$GITHUB_OUTPUT"; exit 0; fi
           git -c core.quotepath=false diff --no-renames --name-only -z "$BASE_SHA" HEAD > "$RUNNER_TEMP/changed.txt"
           node -e "const { matchesGlob } = require('node:path'); const files = require('node:fs').readFileSync(process.env.RUNNER_TEMP + '/changed.txt', 'utf8').split('\0').filter(Boolean); const ignore = JSON.parse(process.env.IGNORE); console.log('code=' + (files.length === 0 || files.some((f) => !ignore.some((g) => matchesGlob(f, g)))));" >> "$GITHUB_OUTPUT"
+
+      - id: skip
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: node components/engineering-kit/kit/gate/main-skip.mjs --sha "$SHA" --repo "$REPO" --require "Plugin tests (ubuntu-latest),Plugin tests (windows-latest)"
 
   test:
     name: Plugin tests (${{ matrix.os }})

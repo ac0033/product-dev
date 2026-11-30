@@ -167,3 +167,55 @@ export function reviewDataFile(data = reviewData()) {
   fs.writeFileSync(p, typeof data === 'string' ? data : JSON.stringify(data, null, 2));
   return p;
 }
+
+/** 取工作流中指定缩进处一个键及其子行，避免在另一个作业里误匹配。 */
+export function workflowBlock(text, indent, key) {
+  const lines = text.split(/\r?\n/);
+  const start = lines.findIndex((line) => line.startsWith(' '.repeat(indent) + key + ':'));
+  if (start < 0) return '';
+  const next = lines.slice(start + 1).findIndex((line) => line.trim() && line.search(/\S/) <= indent);
+  return lines.slice(start, next < 0 ? undefined : start + next + 1).join('\n');
+}
+
+/** 两份工作流共用同一组 main 推送约束；脚本位置、必需检查、容错由调用方指定。 */
+export function mainSkipWorkflowTests({ test, assert, label, workflow, command, tolerateMissing }) {
+  const changes = () => workflowBlock(workflow(), 2, 'changes');
+  const outputs = () => workflowBlock(changes(), 4, 'outputs');
+  const steps = () => workflowBlock(changes(), 4, 'steps').split(/^      - /m).slice(1);
+  const id = (step, name) => new RegExp(`^\\s*id:\\s*${name}\\s*$`, 'm').test(step);
+  const skipStep = () => steps().find((step) => id(step, 'skip')) ?? '';
+  const scenario = (name, fn) => test(`B10：${label}${name}`, fn);
+
+  scenario('的 changes 作业具有三项读取权限', () => {
+    const permissions = workflowBlock(changes(), 4, 'permissions');
+    for (const key of ['contents', 'pull-requests', 'checks']) {
+      assert.match(permissions, new RegExp(`\\b${key}:\\s*read\\b`));
+    }
+  });
+  scenario('在 diff 和 Node 安装之后执行 skip 步骤', () => {
+    const all = steps();
+    const skip = all.findIndex((step) => id(step, 'skip'));
+    for (const before of [all.findIndex((step) => id(step, 'diff')), all.findIndex((step) => step.includes('uses: actions/setup-node@'))]) {
+      assert.ok(before >= 0 && skip > before, 'skip 须排在 diff 和 setup-node 之后');
+    }
+  });
+  scenario('仅在 main 的 push 事件判定跳过', () => {
+    assert.match(skipStep(), /^\s*if:\s*(?:\$\{\{\s*)?github\.event_name\s*==\s*'push'\s*&&\s*github\.ref\s*==\s*'refs\/heads\/main'(?:\s*\}\})?\s*$/m);
+  });
+  scenario('用事件的令牌、提交和仓库调用判定命令', () => {
+    const step = skipStep();
+    const env = workflowBlock(step, 8, 'env');
+    for (const [key, field] of [['GH_TOKEN', 'token'], ['SHA', 'sha'], ['REPO', 'repository']]) {
+      assert.match(env, new RegExp(`^\\s*${key}:\\s*\\$\\{\\{\\s*github\\.${field}\\s*\\}\\}\\s*$`, 'm'));
+    }
+    assert.ok(step.includes(command), `skip 步骤缺少命令 ${command}`);
+  });
+  scenario('仅在 skip 输出 true 时覆盖 diff 结果', () => {
+    assert.match(outputs(), /^\s*code:\s*\$\{\{\s*steps\.skip\.outputs\.skip == 'true' && 'false' \|\| steps\.diff\.outputs\.code\s*\}\}\s*$/m);
+    const tests = workflowBlock(workflow(), 2, 'test');
+    assert.match(tests, /if:.*needs\.changes\.outputs\.code == 'true'/);
+  });
+  if (tolerateMissing) {
+    scenario('缺少套件脚本时继续运行', () => assert.match(skipStep(), /^\s*continue-on-error:\s*true\s*$/m));
+  }
+}
