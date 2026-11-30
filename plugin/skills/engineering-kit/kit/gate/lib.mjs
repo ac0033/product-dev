@@ -3,7 +3,7 @@
 // 测试与复审记录是不是针对这份内容、这个基准提交做的（绑定）。范围只有一个口径（gateScope）：
 // 配置、豁免表和套件脚本永远在范围内。判定依据不由被审分支决定，在 loadConfig 一处得出：基准分支设置（base）取默认主干上的配置，
 // 判定策略字段（含复审轮次、收口方式和风险登记路径，见 POLICY_KEYS）取基准提交上的配置。
-// 等 CI 时绑定最终提交；复审记录沿第一父链逐步验证，干净合入主干以 git 自动合并的树为准。
+// 等 CI 时绑定最终提交，查询耗时计入上限；复审记录沿第一父链逐步验证，仅干净合入主干需要 git 计算合并树。
 // 锁、记录与计算合并树产生的对象都写在 git 目录里，
 // 不污染工作区。测试与推送前复审记录放在各工作树自己的 git 目录（互不覆盖）；全局锁与 PR 审查记录（pr 流程）
 // 放在 git 公共目录：同一仓库同时只跑一个闸门，PR 的复审与合并可以在不同工作树进行。
@@ -264,6 +264,21 @@ export function resolveBase(root, base) {
   }
   if (!git(root, ['rev-parse', '--verify', '--quiet', 'HEAD']).ok) return EMPTY_TREE;
   throw new Error('无法自动识别基准分支（试过 origin/HEAD、origin/main、origin/master、main、master），请在 engineering.config.json 的 modules.gate.base 写明');
+}
+
+/** 把完整远端跟踪引用按已配置的最长远端名拆成 { remote, branch }。找不到对应远端或分支时抛错。 */
+export function splitRemoteRef(root, fullRef) {
+  const prefix = 'refs/remotes/';
+  if (!fullRef.startsWith(prefix)) throw new Error('不是完整的远端跟踪引用：' + fullRef);
+  const ref = fullRef.slice(prefix.length);
+  const listed = git(root, ['remote']);
+  if (!listed.ok) throw new Error('无法列出基准分支的远端：' + listed.err.trim());
+  const matches = listed.out.trim().split(/\r?\n/).filter((name) => name && ref.startsWith(name + '/'));
+  const remote = matches.sort((a, b) => b.length - a.length)[0];
+  if (!remote || ref.length === remote.length + 1) throw new Error('无法确定基准分支的远端或分支名：' + fullRef);
+  const branch = ref.slice(remote.length + 1);
+  if (branch === 'HEAD') throw new Error('无法确定远端 HEAD 指向的基准分支：' + fullRef);
+  return { remote, branch };
 }
 
 /**
@@ -698,10 +713,10 @@ export function ciStatus(checks, requiredChecks = []) {
 
 /**
  * 读取 PR 的状态、最终提交与 CI 结果（gh pr view；statusCheckRollup 是最终提交上的检查）。
- * requiredChecks 是生效的必需检查名（见 ciStatus）。返回 PR 状态、草稿标记、最终提交、检查数量及 CI 判定；gh 失败或输出不合法时抛错。
+ * requiredChecks 是生效的必需检查名（见 ciStatus）。返回 PR 状态、目标分支（缺失为 null）、草稿标记、最终提交、检查数量及 CI 判定；gh 失败或输出不合法时抛错。
  */
 export function readPr(root, pr, gh, requiredChecks = []) {
-  const out = runGh(gh, ['pr', 'view', pr, '--json', 'state,headRefOid,statusCheckRollup,isDraft'], root);
+  const out = runGh(gh, ['pr', 'view', pr, '--json', 'state,headRefOid,statusCheckRollup,isDraft,baseRefName'], root);
   let j;
   try {
     j = JSON.parse(out);
@@ -710,7 +725,7 @@ export function readPr(root, pr, gh, requiredChecks = []) {
   }
   if (!j || !j.headRefOid) throw new Error('gh pr view 的输出缺少最终提交（headRefOid）');
   const ci = ciStatus(j.statusCheckRollup, requiredChecks);
-  return { state: j.state, draft: j.isDraft === true, head: j.headRefOid, checkCount: j.statusCheckRollup?.length ?? 0, ciProblems: ci.problems, ci };
+  return { state: j.state, baseRef: j.baseRefName ?? null, draft: j.isDraft === true, head: j.headRefOid, checkCount: j.statusCheckRollup?.length ?? 0, ciProblems: ci.problems, ci };
 }
 
 /** PR 等待 CI 的默认分钟数。 */
@@ -750,6 +765,7 @@ export function waitForCi({ root, pr, gh = defaultGh, requiredChecks, minutes = 
     const progress = `PR #${pr} 等待 CI 已用 ${Math.floor(elapsed / 1000)} 秒，进行中：${waiting || '无'}`;
     log(progress);
     const stop = (reason, lines) => ({ ok: false, head, st, reason, lines });
+    if (elapsed > limit) return stop('timeout', [`等待 CI 超时：最后一次查询在上限之后才返回。${progress}`]);
     if (st.state !== 'OPEN') return stop('closed', [`PR #${pr} 不是打开状态（${st.state}）`]);
     if (st.draft) return stop('draft', [draftHint(pr)]);
     if (head !== expectHead) return stop('head-changed', [`最终提交已变化：等待的提交 ${expectHead.slice(0, 12)}，当前提交 ${head.slice(0, 12)}`]);
@@ -834,7 +850,6 @@ export function reuseChain(root, from, to, config, { allowDocs }) {
     const chain = firstParentSteps(root, from, to);
     const base = git(root, ['rev-parse', '--verify', resolveBase(root, config.base) + '^{commit}']);
     if (!base.ok) throw new Error(`无法解析基准分支 ${config.base}，请先 git fetch`);
-    if (!supportsMergeTreeWrite(root)) throw new Error(`提交 ${chain[0].sha.slice(0, 12)}：需要 Git 2.38 或更新版本`);
     for (const { sha, parents } of chain) {
       if (parents.length === 1) {
         if (!allowDocs || !onlyDocsBetween(root, parents[0], sha, config)) {

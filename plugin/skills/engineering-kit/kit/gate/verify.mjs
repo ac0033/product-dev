@@ -10,7 +10,7 @@
 //   判定策略（reviewIgnore、reviewFlow 等）取基准提交上的配置，工作区写的值与生效值不同时给提示行。只改文档的推送直接放行。
 // 范围内有未提交改动、基准分支解析不了时拒绝。失败时列出阻塞原因，退出码 1。
 // git pre-push 钩子带 --pre-push 调用：另从 stdin 读取实际要推送的引用，分支推送的提交必须是当前 HEAD
-//   （闸门核对的就是它）或已在基准分支里。受保护的基准分支禁止更新和删除，其他纯删除推送无需工作区核对。
+//   （闸门核对的就是它）或已在基准分支里。受保护的基准分支禁止更新和删除，纯删除非分支引用直接放行。
 // 用法：node scripts/engineering/gate/verify.mjs
 //       node scripts/engineering/gate/verify.mjs --pre-push <远端名> <远端地址>   （由 pre-push 钩子调用，stdin 为推送的引用）
 import fs from 'node:fs';
@@ -33,6 +33,7 @@ import {
   readRecord,
   repoRoot,
   resolveBase,
+  splitRemoteRef,
   treeHash,
   uncommittedInScope,
 } from './lib.mjs';
@@ -148,7 +149,7 @@ function basePushRef(root, base) {
   if (!result.ok || result.err.trim()) throw new Error(`无法确定基准分支 ${base} 的推送目标：${result.err.trim()}`);
   const full = result.out.trim();
   if (full.startsWith('refs/heads/')) return full;
-  if (full.startsWith('refs/remotes/')) return full.replace(/^refs\/remotes\/[^/]+\//, 'refs/heads/');
+  if (full.startsWith('refs/remotes/')) return 'refs/heads/' + splitRemoteRef(root, full).branch;
   return null;
 }
 
@@ -193,11 +194,13 @@ export function pushRefProblems(root, config, updates) {
  */
 export function verifyPush({ root, stdin }) {
   const updates = parsePushUpdates(stdin);
+  if (onlyDeletes(updates)) {
+    const problems = updates.some((u) => u.remoteRef.startsWith('refs/heads/'))
+      ? pushRefProblems(root, loadConfig(root), updates) : [];
+    return { ok: !problems.length, problems, note: '只删除远端引用，不上传提交，无需核对工作区' };
+  }
   const config = loadConfig(root);
   const refProblems = pushRefProblems(root, config, updates);
-  if (onlyDeletes(updates)) {
-    return { ok: !refProblems.length, problems: refProblems, note: '只删除远端引用，不上传提交，无需核对工作区' };
-  }
   const res = verify({ root, config });
   const problems = [...refProblems, ...res.problems];
   return { ok: problems.length === 0, problems, note: res.note };

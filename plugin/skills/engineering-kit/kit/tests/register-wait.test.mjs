@@ -188,6 +188,19 @@ function externalFixture(barrier) {
 
 const runArgs = ['run', '--executor', 'fake', '--register', '--summary', '已核对', '--pr', '7'];
 
+test('K-M5：外部复审报告保存后查询异常时提示补登', () => {
+  const { root, head, dir, env } = externalFixture();
+  const out = path.join(dir, 'run');
+  const report = path.join(out, 'result', 'review.json');
+  const cli = ciCli(root, 'external-review', [...runArgs, '--wait-ci', '--out-dir', out],
+    [ciView(head, [pendingCheck]), {}], { env: { ...env, EK_TEST_REPORT_READY: report } });
+  assert.equal(cli.status, 1, cli.message);
+  assert.ok(fs.existsSync(report));
+  assert.equal(fs.existsSync(record(root)), false);
+  assert.match(cli.message, /等待 CI 时查询失败.*headRefOid/);
+  assert.ok(cli.message.includes('register --run-dir "' + out + '"'), cli.message);
+});
+
 test('B3：两项外部复审同时运行并竞争登记，两份 fail 只计一轮', async () => {
   const barrier = tmpDir('ekit-register-barrier-');
   const { root, head, env } = externalFixture(barrier);

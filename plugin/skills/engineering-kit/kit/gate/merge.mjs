@@ -9,12 +9,12 @@
 // 按分档不做审查，只核对 PR 打开与 CI 全过。开启轮次收口时，普通双审未通过则在同一把 PR 锁内重新核对已登记的收口及当前提交。全部满足才执行
 // gh pr merge --match-head-commit（核对之后再有人推送，GitHub 会拒绝合并），默认 squash 并删除远端分支。
 // 任一项不满足就逐条列出原因、以 1 退出、不合并；gh 不存在或调用失败同样报错退出。
-// --wait-ci 在 PR 锁外等 CI；--update 持仓库合并队列锁更新分支、等 CI 并复查主干，最多三轮。
+// --wait-ci 在 PR 锁外等 CI；--update 核对 PR 目标分支、绑定预期头更新，持队列锁按每轮抓取的主干策略等 CI，最多三轮。
 // 用法：node scripts/engineering/gate/merge.mjs <PR> [--method squash|merge|rebase] [--wait-ci[=分钟]] [--update]
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { checkPrClosure, readLog } from './review.mjs';
-import { assertPolicy, CI_POLL_MS, CI_WAIT_DEFAULT_MINUTES, configAtRev, defaultGh, diffNames, draftHint, forkPoint, git, isIgnoredDoc, isMain, loadConfig, parseWaitCi, prLogFile, prNumber, prRecordFile, readPr, repoRoot, resolveBase, reuseChain, runGh, sleepMs, waitForCi, withLock, withPrLock } from './lib.mjs';
+import { assertPolicy, CI_POLL_MS, CI_WAIT_DEFAULT_MINUTES, configAtRev, defaultGh, diffNames, draftHint, forkPoint, git, isIgnoredDoc, isMain, loadConfig, parseWaitCi, prLogFile, prNumber, prRecordFile, readPr, repoRoot, resolveBase, reuseChain, runGh, sleepMs, splitRemoteRef, waitForCi, withLock, withPrLock } from './lib.mjs';
 
 /** 允许的合并方式（对应 gh pr merge 的 --squash、--merge、--rebase）。 */
 const METHODS = ['squash', 'merge', 'rebase'];
@@ -31,7 +31,9 @@ const REQUIRED = [
 /** 已验证的沿用链按提交类别计数，写明两端和判据。 */
 function reuseNote(name, from, to, steps) {
   const docs = steps.filter((step) => step.kind === 'docs').length;
-  return `沿用${name}记录：记录针对提交 ${from.slice(0, 12)}，到最终提交 ${to.slice(0, 12)} 之间 ${steps.length} 个提交（干净合入主干 ${steps.length - docs} 个${docs ? '、只改文档 ' + docs + ' 个' : ''}；依据：合并树等于 git merge-tree 的结果）`;
+  const details = steps.map(({ sha, kind }) => sha.slice(0, 12) + (kind === 'docs'
+    ? ' 只改文档' : ' 干净合入主干（合并树等于 git merge-tree 的结果）'));
+  return `沿用${name}记录：记录针对提交 ${from.slice(0, 12)}，到最终提交 ${to.slice(0, 12)} 之间 ${steps.length} 个提交（干净合入主干 ${steps.length - docs} 个${docs ? '、只改文档 ' + docs + ' 个' : ''}）。${details.join('、')}`;
 }
 
 /**
@@ -177,10 +179,18 @@ function fetchTarget(root, config, run) {
   const full = run(['rev-parse', '--symbolic-full-name', base]);
   if (full.startsWith('refs/heads/')) return { remote: 'origin', branch: full.slice('refs/heads/'.length) };
   if (!full.startsWith('refs/remotes/')) throw new Error('无法确定要抓取的基准分支：' + base);
-  const ref = full.slice('refs/remotes/'.length);
-  const remote = run(['remote']).split(/\r?\n/).filter((name) => ref.startsWith(name + '/')).sort((a, b) => b.length - a.length)[0];
-  if (!remote) throw new Error('找不到基准分支的远端：' + base);
-  return { remote, branch: ref.slice(remote.length + 1) };
+  return splitRemoteRef(root, full);
+}
+
+/** 要求 GitHub 只更新读过的 PR 头。区分新推送和冲突，失败时交由队列报告并释放锁。 */
+function updateBranch(root, pr, gh, head) {
+  const result = gh(['api', '--method', 'PUT', `repos/{owner}/{repo}/pulls/${pr}/update-branch`, '-f', 'expected_head_sha=' + head], root);
+  if (result?.status === 0 && !result.error) return;
+  const detail = [result?.stderr, result?.stdout].filter(Boolean).join('\n').trim();
+  if (/\b422\b/.test(detail) && /expected[_ ]head[_ ]sha.*(?:match|mismatch)|head (?:branch|ref|sha).*?(?:modified|changed|mismatch)/i.test(detail)) {
+    throw new Error('PR 在读取与更新之间有新推送，停止');
+  }
+  throw new Error(`更新 PR 分支失败：${result?.error?.message || detail || '无法取得 update-branch 的响应'}`);
 }
 
 /** 更新后的 PR 头须在一分钟内变化，遇关闭、草稿、冲突或读取失败均停止。 */
@@ -210,6 +220,10 @@ function mergeQueued(opts, config, notes) {
     return result.out.trim();
   };
   const { remote, branch } = fetchTarget(root, config, run);
+  const requireBase = (st) => {
+    if (st.baseRef !== branch) throw new Error(`PR 的目标分支是 ${st.baseRef ?? '（未知）'}，与配置的基准分支 ${branch} 不一致，不经队列合并`);
+  };
+  requireBase(readPr(root, pr, gh));
   const ref = 'refs/engineering-gate/merge-queue/' + randomUUID();
   const fetchTips = () => {
     run(['fetch', '--atomic', '--no-tags', '--no-write-fetch-head', '--', remote,
@@ -226,17 +240,20 @@ function mergeQueued(opts, config, notes) {
     for (let round = 1; round <= 3; round++) {
       if (tips.behind) {
         const st = readPr(root, pr, gh);
+        requireBase(st);
         if (st.state !== 'OPEN') throw new Error(`PR #${pr} 不是打开状态（${st.state}）`);
         if (st.draft) throw new Error(draftHint(pr));
         requireHead(tips.head, st.head);
-        runGh(gh, ['pr', 'update-branch', pr], root);
+        updateBranch(root, pr, gh, st.head);
         const updated = updatedHead(opts, tips.head);
         tips = fetchTips();
         requireHead(updated, tips.head);
         notes.push(`第 ${round} 轮已更新分支，最终提交 ${tips.head.slice(0, 12)}`);
       } else notes.push(`第 ${round} 轮已包含主干，无需更新，最终提交 ${tips.head.slice(0, 12)}`);
-      const waited = waitForCi({ ...opts, minutes, requiredChecks: config.requiredChecks, expectHead: tips.head });
+      const policy = configAtRev(root, tips.base) ?? config;
+      const waited = waitForCi({ ...opts, minutes, requiredChecks: policy.requiredChecks, expectHead: tips.head });
       if (!waited.ok) return { ok: false, problems: waited.lines, notes, head: waited.head, ci: waited.st.ci };
+      requireBase(waited.st);
       notes.push(...waited.lines);
       const latest = fetchTips();
       requireHead(tips.head, latest.head);

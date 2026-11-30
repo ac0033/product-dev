@@ -377,6 +377,7 @@ jobs:
       contents: read
       pull-requests: read
       checks: read
+      statuses: read
     runs-on: ${linux}
     outputs:
       code: \${{ steps.skip.outputs.skip == 'true' && 'false' || steps.diff.outputs.code }}

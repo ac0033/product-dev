@@ -223,10 +223,7 @@ test('B5：本地缺提交时提示先 git fetch', () => {
   refused(chain(root, head, missing, true), missing, /git fetch/);
 });
 
-test('B5：旧 Git 缺少 write-tree 时拒绝沿用', () => {
-  const { root, head } = ciPrRepo();
-  advance(root);
-  const last = mergeMain(root);
+function chainWithOldGit(root, head, last) {
   // 单独进程从第一次查询起就是 2.37，避免复用别的用例已探测的 Git 能力。
   const script = [
     'import cp from "node:child_process";',
@@ -245,7 +242,39 @@ test('B5：旧 Git 缺少 write-tree 时拒绝沿用', () => {
   const url = new URL('../gate/lib.mjs', import.meta.url).href;
   const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, url, root, head, last], { encoding: 'utf8' });
   assert.equal(child.status, 0, child.stderr);
-  const result = JSON.parse(child.stdout);
+  return JSON.parse(child.stdout);
+}
+
+test('B5：旧 Git 缺少 write-tree 时拒绝沿用', () => {
+  const { root, head } = ciPrRepo();
+  advance(root);
+  const last = mergeMain(root);
+  const result = chainWithOldGit(root, head, last);
   assert.equal(result.supported, false);
   refused(result.chain, last, /git|版本|write-tree/i);
+});
+
+test('C-M6：旧 Git 可沿用纯文档链，遇合并才拒绝', () => {
+  const { root, head } = ciPrRepo();
+  const doc = commit(root, 'docs/old.md', '文档修订');
+  assert.deepEqual(chainWithOldGit(root, head, doc).chain, { ok: true, steps: [{ sha: doc, kind: 'docs' }] });
+  advance(root);
+  const last = mergeMain(root);
+  refused(chainWithOldGit(root, head, last).chain, last, /Git 2\.38/);
+});
+
+test('C-L1：沿用日志按顺序列出各提交的依据，纯文档不引用合并树', async () => {
+  const { root, head } = ciPrRepo();
+  await register(root, head, 'code');
+  const doc = commit(root, 'docs/note.md', '说明');
+  const codeNote = (sha) => merge(root, sha).notes.find((line) => line.includes('沿用代码复审'));
+  const docNote = codeNote(doc);
+  const docStep = doc.slice(0, 12) + ' 只改文档';
+  assert.ok(docNote.includes(docStep), docNote);
+  assert.doesNotMatch(docNote, /合并树|merge-tree/);
+  advance(root);
+  const last = mergeMain(root);
+  const mixed = codeNote(last);
+  const mergeStep = last.slice(0, 12) + ' 干净合入主干（合并树等于 git merge-tree 的结果）';
+  assert.ok(mixed.includes(docStep) && mixed.indexOf(mergeStep) > mixed.indexOf(docStep), mixed);
 });
