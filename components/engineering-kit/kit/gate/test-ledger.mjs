@@ -354,17 +354,30 @@ function reportCandidates(root, patterns) {
   return { files: [...found].sort(), errors };
 }
 
+// 命令前读不出某个候选的状态：命令后无法确认它有没有被这条命令改过，只单列这一个候选，其余照常
+const UNKNOWN_MARK = '（命令前状态读不出）';
+
+/** 配置来源的路径在词法上是否落在仓库之外（含 .. 和另一个盘符）；这样的候选不探测、不打开。 */
+function outsideRepo(root, file) {
+  const rel = path.relative(path.resolve(root), file);
+  return rel === '' || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel);
+}
+
 /**
  * 命令运行前各候选报告的标记（闸门在每个测试命令前取一份，命令后只收标记变了的）。不存在的候选不记；
- * 枚举或读状态出错时抛错（调用方把它当“基线不可用”：这条命令写了哪些报告无法确认，降级为命令级记录）。
+ * confine 为 true（配置来源）时与采集同一个边界：词法越界的候选不探测。单个候选读状态出错只记它为“读不出”；
+ * 候选枚举（glob）本身出错时抛错（调用方把它当“基线不可用”：这条命令写了哪些报告无法确认，降级为命令级记录）。
  */
-export function snapshotReports(root, patterns) {
+export function snapshotReports(root, patterns, { confine = false } = {}) {
   const marks = new Map();
   const { files, errors } = reportCandidates(root, patterns);
   if (errors.length) throw Object.assign(new Error(errors[0].error), { code: errors[0].error });
   for (const file of files) {
-    const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
-    if (stat?.isFile()) marks.set(file, signature(stat));
+    if (confine && outsideRepo(root, file)) continue;
+    try {
+      const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+      if (stat?.isFile()) marks.set(file, signature(stat));
+    } catch { marks.set(file, UNKNOWN_MARK); }
   }
   return marks;
 }
@@ -418,9 +431,10 @@ export function readReports(root, patterns, startedAt = -Infinity, { confine = f
   const flags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
   for (const file of files) {
     // 配置来源的路径先在词法上排除越出仓库的候选（含 .. 和另一个盘符），不去探测、打开仓库外的文件
-    if (confine) {
-      const rel = path.relative(path.resolve(root), file);
-      if (rel === '' || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) continue;
+    if (confine && outsideRepo(root, file)) continue;
+    if (before?.get(file) === UNKNOWN_MARK) {
+      out.push({ path: file, error: '命令前的状态读不出，无法确认归属' });
+      continue;
     }
     let fd = null;
     try {
@@ -443,7 +457,7 @@ export function readReports(root, patterns, startedAt = -Infinity, { confine = f
 
 /** 命令运行前取一份配置的 testReports 标记（闸门在每个测试命令前调用）。 */
 export function snapshotConfiguredReports(root, config) {
-  return snapshotReports(root, config.testReports);
+  return snapshotReports(root, config.testReports, { confine: true });
 }
 
 /**

@@ -1014,7 +1014,6 @@ test('F20 ledgerLockName：目录别名下指向尚不存在目标的相对链�
 test('F21 报告基线：读不出基线时 collectReports 不猜归属，降级为读不出的记录；原地改写并还原修改时间的报告仍被认作改过', async () => {
   const { snapshotReports, collectReports, readReports, buildEntries } = await lib();
   const root = repoWithTests();
-  assert.throws(() => snapshotReports(root, ['reports/ok.xml', 'reports/bad\0.xml']), /./);
   const degraded = collectReports(root, { testReports: ['reports/*.xml'] }, null);
   assert.equal(degraded.length, 1);
   assert.ok(degraded[0].error);
@@ -1039,4 +1038,26 @@ test('F22 pytest 模块段首字母大写：只剥 Test 开头的类名段，别
   commitAll(root, 'prefix');
   assert.deepEqual(parseJUnit(pytestXml('tests.Support.Helper'), { root }).files.map((f) => f.file), ['（未知文件）']);
   assert.deepEqual(parseJUnit(pytestXml('tests.Support.TestA'), { root }).files.map((f) => f.file), ['（未知文件）'], 'tests/Support.py 不存在就不再往前截到 tests.py');
+});
+
+test('F24 报告快照与采集共用越界边界：词法越界的候选不探测；单个候选读状态出错只单列它，同批合法报告仍归属', async () => {
+  const { snapshotConfiguredReports, collectReports, buildEntries } = await lib();
+  const root = repoWithTests();
+  fs.mkdirSync(path.join(root, 'reports'), { recursive: true });
+  const outside = junitDir({ 'o.xml': '<testsuites/>' });
+  const escaping = slash(path.relative(root, path.join(outside, 'o.xml')));
+  const config = { testReports: [escaping, 'reports/bad' + String.fromCharCode(0) + '.xml', 'reports/*.xml'] };
+  const realStat = fs.statSync;
+  const probed = [];
+  fs.statSync = (p, ...rest) => { probed.push(String(p)); return realStat(p, ...rest); };
+  let before;
+  try { before = snapshotConfiguredReports(root, config); } finally { fs.statSync = realStat; }
+  assert.ok(!probed.some((p) => p.includes('o.xml')), '越界候选不探测：' + probed.join('|'));
+  write(root, 'reports/a.xml', junit(tc('tests/a.test.mjs')));
+  const reports = collectReports(root, config, before);
+  assert.ok(reports.some((r) => r.path.endsWith('a.xml') && r.text), JSON.stringify(reports));
+  const unknown = reports.find((r) => r.path.includes('bad'));
+  assert.ok(unknown?.error, '读不出基线的那一个单列：' + JSON.stringify(reports));
+  const entries = buildEntries({ ...BASE_ARGS, root, reports });
+  assert.deepEqual(entries.filter((e) => e.file !== null).map((e) => e.file), ['tests/a.test.mjs'], '合法报告仍是文件级');
 });
