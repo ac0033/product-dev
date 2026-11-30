@@ -19,7 +19,8 @@
 //       代码复审的最新一条写 review.json（推送核对读它）；一致性审写 review-consistency.json（推送核对不要求）；
 //       每次登记另追加到 reviews/log.jsonl（轮次按分支从这里数），报告副本放在 reviews/branches/<分支>/ 下。
 //   pr：复审可以与 CI 并行开始；CI 全部通过后才针对 PR 的最终提交登记。登记时用 gh 读取 PR，PR 未打开或 CI 未全部通过
-//       （必需检查须为成功，判定见 lib.mjs 的 ciStatus）时拒绝。
+//       （必需检查须为成功，判定见 lib.mjs 的 ciStatus）时拒绝。pass、fail、accept 可带 --wait-ci[=分钟] 在锁外等 CI；
+//       并行登记最长等锁一分钟，进锁后重新核对草稿状态、CI 和被审提交。收口的修复差异扣除可验证的干净合入主干。
 //       记录放 git 公共目录：每个 kind 一份最新记录（merge.mjs 核对），每次登记另追加到 pr/<编号>/log.jsonl（轮次从这里数）。
 // 用法：node scripts/engineering/gate/review.mjs pass|fail [--kind code|consistency] --reviewer <名> --report <报告文件> --summary "<一句话>" [--user-decision "<用户的决定及出处>"]
 //       node scripts/engineering/gate/review.mjs defer --kind consistency --reason "<理由>"
@@ -33,9 +34,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   assertPolicy,
+  cleanMainMerge,
   configAtRev,
   defaultGh,
-  diffNames,
+  draftHint,
+  firstParentSteps,
   forkPoint,
   git,
   gateScope,
@@ -45,11 +48,13 @@ import {
   isMain,
   isTestFile,
   loadConfig,
+  parseWaitCi,
   prLogFile,
   prNumber,
   prRecordFile,
   readPr,
   readRecord,
+  REGISTER_LOCK_WAIT_MS,
   recordDir,
   repoRoot,
   resolveBase,
@@ -58,6 +63,7 @@ import {
   treeHash,
   treeHashAt,
   uncommittedInScope,
+  waitForCi,
   writeRecord,
 } from './lib.mjs';
 
@@ -232,13 +238,16 @@ function argProblem({ verdict, kind, reason, userDecision }) {
  * 登记复审结论。返回 { ok, message, record? }；不通过的登记也会写入（verdict=fail），核对时只认 pass 与 accept（一致性审另认 defer）。
  * pr 流程下 gh 不存在或调用失败时抛错（不放行）；gh 可注入，测试用假的实现。
  */
-export function recordReview({ root, verdict, reviewer, reportPath, reviewData, evidenceChecked, summary = '', pr, kind, reason, userDecision, gh = defaultGh, viaExternalReview = false }) {
+export function recordReview({ root, verdict, reviewer, reportPath, reviewData, evidenceChecked, summary = '', pr, kind, reason, userDecision, gh = defaultGh, viaExternalReview = false, waitMinutes = null }) {
   if (typeof reviewer === 'string' && reviewer.startsWith(EXTERNAL_REVIEWER_PREFIX) && viaExternalReview !== true) {
     return { ok: false, message: `复审者名 ${reviewer} 以 ${EXTERNAL_REVIEWER_PREFIX} 开头，只能由 external-review.mjs 登记（它启动执行器、核对副本与最终提交、按发现判定结论后才登记），手动 review.mjs 不接受这类名字；外部复审判不通过、用户决定接受风险，或已审满轮次上限、用户同意继续的，用 external-review.mjs register --run-dir <运行目录> --user-decision "<用户的决定及出处>"（接受不通过的结论、不再修改的另加 --accept）；宿主没有子代理而由用户另开全新会话复审的，登记名用 general-purpose` };
   }
   const config = loadConfig(root);
   assertPolicy(config); // reviewFlow、requiredChecks、reviewers、reviewMinChars、reviewSections、reviewKeyword、maxReviewRounds 取基准提交上的配置，取不到时不按工作区的值登记
-  if (config.reviewFlow === 'pr') return recordPrReview({ root, config, verdict, reviewer, reportPath, reviewData, evidenceChecked, summary, pr, kind, reason, userDecision, gh });
+  if (waitMinutes !== null && (config.reviewFlow !== 'pr' || pr === undefined || !['pass', 'fail', 'accept'].includes(verdict))) {
+    return { ok: false, message: '--wait-ci 只适用于带 --pr 的 pass、fail 或 accept 登记' };
+  }
+  if (config.reviewFlow === 'pr') return recordPrReview({ root, config, verdict, reviewer, reportPath, reviewData, evidenceChecked, summary, pr, kind, reason, userDecision, gh, waitMinutes });
   if (pr !== undefined) {
     return { ok: false, message: '本项目的复审流程是 pre-push，不接受 --pr；要启用 PR 双审，在主干上把 modules.gate.reviewFlow 改为 pr（闸门按基准提交上的配置判定）' };
   }
@@ -318,7 +327,7 @@ export function recordReview({ root, verdict, reviewer, reportPath, reviewData, 
 }
 
 /** pr 流程的登记：校验参数与报告，核对轮次，读取 PR（须打开、CI 全过），把结论绑定到 PR 的最终提交。 */
-function recordPrReview({ root, config, verdict, reviewer, reportPath, reviewData, evidenceChecked, summary, pr, kind, reason, userDecision, gh }) {
+function recordPrReview({ root, config, verdict, reviewer, reportPath, reviewData, evidenceChecked, summary, pr, kind, reason, userDecision, gh, waitMinutes }) {
   if (!VERDICTS.includes(verdict)) return { ok: false, message: '结论只能是 pass、fail、defer 或 accept' };
   if (pr === undefined || !Object.hasOwn(KINDS, kind)) return { ok: false, message: '本项目的复审流程是 pr：须带 --pr <编号> 与 --kind code|consistency' };
   const no = prNumber(pr);
@@ -326,7 +335,11 @@ function recordPrReview({ root, config, verdict, reviewer, reportPath, reviewDat
   if (bad) return { ok: false, message: bad };
   const checked = verdict === 'defer' ? {} : checkedData({ config, reviewer, reportPath, reviewData });
   if (checked.message) return { ok: false, message: checked.message };
-  return withPrLock(root, no, () => registerLocked({ root, config, verdict, reviewer, data: checked.data, evidenceChecked, summary, no, kind, reason, userDecision, gh }));
+  if (waitMinutes !== null) {
+    const waited = waitForCi({ root, pr: no, gh, requiredChecks: config.requiredChecks, minutes: waitMinutes, expectHead: checked.data?.reviewedCommit });
+    if (!waited.ok) return { ok: false, message: waited.lines.join('\n') };
+  }
+  return withPrLock(root, no, () => registerLocked({ root, config, verdict, reviewer, data: checked.data, evidenceChecked, summary, no, kind, reason, userDecision, gh }), { waitMs: REGISTER_LOCK_WAIT_MS });
 }
 
 /** 在同一把锁下读取历史、核对 PR 和覆盖范围，再登记这一轮。 */
@@ -337,6 +350,7 @@ function registerLocked({ root, config, verdict, reviewer, data, evidenceChecked
 
   const st = readPr(root, no, gh, config.requiredChecks); // gh 失败时抛错；必需检查名取基准提交上的配置
   if (st.state !== 'OPEN') return { ok: false, message: `PR #${no} 不是打开状态（${st.state}），不能登记` };
+  if (st.draft) return { ok: false, message: draftHint(no) };
   if (st.ciProblems.length > 0) return { ok: false, message: `CI 未在最终提交 ${st.head.slice(0, 12)} 上全部通过，不能登记：\n  ${st.ciProblems.join('\n  ')}` };
   let coverage;
   if (data) {
@@ -431,25 +445,25 @@ export function checkPrClosure(root, no, config, st, priorClose = {}) {
   const evidence = riskEvidence(no, state.latest);
   const registerPath = config.riskRegister;
   const blob = git(root, ['show', st.head + ':' + registerPath]);
-  const diff = failHead && diffNames(root, [failHead, st.head]);
+  const diff = failHead && repairStats(root, failHead, st.head, config);
   // 白名单里的测试按失败提交（复审过的内容）上的 testGlobs 认定：修复差异里改配置本身会被白名单拦下，分支放宽 testGlobs 也绕不过去
   const reviewedConfig = failHead ? configAtRev(root, failHead) : null;
   const exempt = (f) => isIgnoredDoc(f, config.reviewIgnore, registerPath) || (!!reviewedConfig && isTestFile(f, reviewedConfig));
   const problems = closureProblems({
-    closure: config.roundClosure, flow: config.reviewFlow, state, prOpen: st.state === 'OPEN', ciProblems: st.ciProblems,
+    closure: config.roundClosure, flow: config.reviewFlow, state, prOpen: st.state === 'OPEN', ciProblems: st.draft ? [draftHint(no)] : st.ciProblems,
     head: st.head, failHead, headIsDescendant: !!failHead && git(root, ['merge-base', '--is-ancestor', failHead, st.head]).ok,
     registerPath, register: blob.ok ? parseRiskRegister(blob.out) : null, expected: evidence.expected,
-    fixDiff: diff?.files ?? [], exempt, declaredFixedIn: declaredFixedIn(root, no, state.latest),
+    fixDiff: diff ? [...diff.keys()] : [], exempt, declaredFixedIn: declaredFixedIn(root, no, state.latest),
     ...priorClose,
   });
-  if (diff && !diff.ok) problems.push('无法读取最新失败提交到最终提交的修复差异');
+  if (failHead && !diff) problems.push('无法读取最新失败提交到最终提交的修复差异');
   // H7：部分覆盖的复审只能登记不通过，不能借收口放行；收口要求失败那一轮的每种审查都完整覆盖（一致性审的延期照旧）
   for (const [kind, record] of Object.entries(state.latest?.records ?? {})) {
     if (record.verdict === 'defer' || record.coverage === 'full') continue;
     problems.push('第 ' + state.latest.index + ' 轮的' + KINDS[kind] + '只覆盖部分差异（' + (record.coverage ?? '没有覆盖记录') + '）：收口要求该轮每种审查都完整覆盖；在失败提交 ' + state.latest.head.slice(0, 12) + ' 上补登一份从分叉点起审的' + KINDS[kind] + '（收口阶段放行，不要用户决定），再 close');
   }
   problems.push(...evidence.problems);
-  return { failHead, round: state.latest?.index, entries: evidence.expected.length, problems };
+  return { failHead, round: state.latest?.index, entries: evidence.expected.length, problems, diff };
 }
 
 export { displayPath };
@@ -458,15 +472,51 @@ export { displayPath };
  * 修复差异按文件的增删行数（二进制文件写“二进制”），供主控核对同一文件里有没有夹带无关改动。
  * `--numstat -z` 每条记录以 NUL 结尾，记录里只有前两个制表符是列分隔符，其后的全部内容都是路径（路径可以含制表符）。
  */
-export function fixDiffLines(root, from, to) {
-  const r = git(root, ['diff', '--no-renames', '--numstat', '-z', from, to]);
-  if (!r.ok) return ['  （读不出按文件的改动行数）'];
-  return r.out.split('\0').filter(Boolean).map((row) => {
-    const a = row.indexOf('\t');
-    const b = row.indexOf('\t', a + 1);
-    const [add, del, file] = [row.slice(0, a), row.slice(a + 1, b), row.slice(b + 1)];
-    return '  ' + displayPath(file) + '：' + (add === '-' ? '二进制' : '+' + add + ' -' + del);
-  });
+export function fixDiffLines(root, from, to, diff = repairStats(root, from, to)) {
+  if (!diff) return ['  （读不出按文件的改动行数）'];
+  return [...diff].map(([file, { binary, add, del }]) =>
+    '  ' + displayPath(file) + '：' + (binary ? '二进制' : '+' + add + ' -' + del));
+}
+
+/** 逐个取第一父差异，扣除经验证的主干合入；无法验证链或含其他合并时保持原来的整体差异。 */
+function repairRanges(root, from, to, config) {
+  const whole = [[from, to]];
+  try {
+    let base;
+    const ranges = [];
+    for (const { sha, parents } of firstParentSteps(root, from, to)) {
+      if (parents.length === 1) ranges.push([parents[0], sha]);
+      else {
+        base ??= resolveBase(root, (config ?? loadConfig(root)).base);
+        if (!cleanMainMerge(root, sha, base).clean) return whole;
+      }
+    }
+    return ranges;
+  } catch {
+    return whole;
+  }
+}
+
+/** 白名单与收口输出共用同一份逐文件统计；路径保留原字节分隔，读不出差异返回 null。 */
+function repairStats(root, from, to, config) {
+  const files = new Map();
+  for (const range of repairRanges(root, from, to, config)) {
+    const r = git(root, ['diff', '--no-renames', '--numstat', '-z', ...range]);
+    if (!r.ok) return null;
+    for (const row of r.out.split('\0').filter(Boolean)) {
+      const a = row.indexOf('\t');
+      const b = row.indexOf('\t', a + 1);
+      const file = row.slice(b + 1);
+      const stats = files.get(file) ?? { binary: false, add: 0, del: 0 };
+      if (row.startsWith('-\t')) stats.binary = true;
+      else {
+        stats.add += Number(row.slice(0, a));
+        stats.del += Number(row.slice(a + 1, b));
+      }
+      files.set(file, stats);
+    }
+  }
+  return files;
 }
 
 /** 风险登记内容里旧格式（0.10.0）行的物理行号。 */
@@ -679,14 +729,14 @@ export function closeRound({ root, pr, summary, gh = defaultGh }) {
   assertPolicy(config);
   return withPrLock(root, no, () => {
     const st = readPr(root, no, gh, config.requiredChecks);
-    const { failHead, round, entries, problems } = checkPrClosure(root, no, config, st);
+    const { failHead, round, entries, problems, diff } = checkPrClosure(root, no, config, st);
     if (!summary?.trim()) problems.push('收口须用 --summary 写明说明');
     if (problems.length) return { ok: false, message: problems.join('\n') };
     const record = { kind: 'close', verdict: 'close', headSha: st.head, failHead, round, riskRegister: config.riskRegister, entries, summary, at: new Date().toISOString() };
     savePrRecord(prRecordFile(root, no, 'close'), prLogFile(root, no), record);
     return { ok: true, message: ['已登记 PR #' + no + ' 第 ' + round + ' 轮收口，核对了 ' + entries + ' 条风险登记',
       '修复差异（' + failHead.slice(0, 12) + '..' + st.head.slice(0, 12) + '）按文件的改动行数，请核对同一文件里没有夹带与修复无关的改动：',
-      ...fixDiffLines(root, failHead, st.head), ...legacyHint(root, st.head, config.riskRegister)].join('\n') };
+      ...fixDiffLines(root, failHead, st.head, diff), ...legacyHint(root, st.head, config.riskRegister)].join('\n') };
   });
 }
 
@@ -695,7 +745,12 @@ function parseArgs(argv) {
   const out = { verdict: argv[0] };
   const allowed = ['--kind', '--reviewer', '--report', '--summary', '--user-decision', '--evidence-checked', '--reason', '--pr'];
   if (out.verdict === 'risks') allowed.push('--fixed-in', '--shared-summary');
-  for (let i = 1; i < argv.length; i += 2) {
+  for (let i = 1; i < argv.length; i++) {
+    if (argv[i] === '--wait-ci' || argv[i].startsWith('--wait-ci=')) {
+      if (!['pass', 'fail', 'accept'].includes(out.verdict)) throw new Error('--wait-ci 只适用于 pass、fail 或 accept 登记');
+      out.waitMinutes = parseWaitCi(argv[i] === '--wait-ci' ? true : argv[i].slice('--wait-ci='.length));
+      continue;
+    }
     if (!allowed.includes(argv[i])) {
       const hint = argv[i] === '--viaExternalReview' ? '；external: 复审者只能由 external-review.mjs 登记' : '';
       throw new Error(`未知参数：${argv[i]}${hint}`);
@@ -704,6 +759,7 @@ function parseArgs(argv) {
     if (argv[i] === '--fixed-in') (out.fixedIn ??= []).push(argv[i + 1]);
     else if (argv[i] === '--shared-summary') (out.sharedSummary ??= []).push(argv[i + 1]);
     else out[argv[i].slice(2)] = argv[i + 1];
+    i++;
   }
   return out;
 }
@@ -720,6 +776,7 @@ if (isMain(import.meta.url)) {
       reportPath: a.report,
       summary: a.summary || '',
       pr: a.pr,
+      waitMinutes: a.waitMinutes,
       kind: a.kind,
       reason: a.reason,
       userDecision: a['user-decision'],
