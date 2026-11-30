@@ -513,7 +513,10 @@ export function ledgerLockName(file) {
     let link = null;
     try { if (fs.lstatSync(abs).isSymbolicLink()) link = fs.readlinkSync(abs); } catch { break; }
     if (link === null) break;
-    abs = physicalPath(link, path.dirname(abs));
+    // 相对链接从链接所在目录的真实位置起算（该目录本身可能是目录链接或联接，Windows 与 POSIX 都一样）
+    let linkDir = path.dirname(abs);
+    try { linkDir = fs.realpathSync(linkDir); } catch { /* 目录读不出就按原样起算 */ }
+    abs = physicalPath(link, linkDir);
   }
   const rest = [];
   let current = abs;
