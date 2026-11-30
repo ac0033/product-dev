@@ -218,6 +218,7 @@ export function mainSkipWorkflowTests({ test, assert, label, workflow, command, 
   if (tolerateMissing) {
     scenario('缺少套件脚本时继续运行', () => assert.match(skipStep(), /^\s*continue-on-error:\s*true\s*$/m));
   }
+}
 
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
