@@ -26,10 +26,11 @@ function fileName(value, root) {
 function owningFile(attrs, suite, root) {
   if (attrs.file || suite.file) return fileName(attrs.file || suite.file, root);
   // pytest 的 classname 是点分模块名，类方法用例后面还带测试类名（tests.test_a.TestA，嵌套类再往后接）：
-  // 除整串外，只再试去掉末尾首字母大写的类名段之后的模块路径，不随意截短，免得记到无关的同名前缀文件上
+  // 除整串外，只再试去掉末尾 Test 开头的类名段（pytest 默认的类名约定）之后的模块路径，不随意截短，免得记到无关的同名前缀文件上；
+  // 类名不按 Test 开头（项目改了 python_classes）时无法靠名字区分，请让报告带 file 属性
   const parts = attrs.classname ? attrs.classname.split('.') : [];
   let end = parts.length;
-  while (end > 1 && /^[A-Z]/.test(parts[end - 1])) end--;
+  while (end > 1 && /^Test/.test(parts[end - 1])) end--;
   const pythonFiles = (end < parts.length ? [parts.length, end] : [parts.length]).filter((n) => n > 0).map((n) => parts.slice(0, n).join('/') + '.py');
   for (const guess of [suite.name, attrs.classname, ...pythonFiles]) {
     if (!guess) continue;
@@ -334,8 +335,8 @@ export function formatReport(report) {
   return lines.join('\n');
 }
 
-/** 报告的“有没有被改过”的标记：修改时间（纳秒）、大小和文件编号。 */
-const signature = (stat) => `${stat.mtimeNs}:${stat.size}:${stat.ino}`;
+/** 报告的“有没有被改过”的标记：修改时间和状态变更时间（纳秒；后者不能被改回去，原地改写并还原修改时间也会变）、大小和文件编号。 */
+const signature = (stat) => `${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}:${stat.ino}`;
 
 /** 与 glob 或字面路径匹配的候选报告（绝对路径，已排序）；glob 本身出错记进 errors。 */
 function reportCandidates(root, patterns) {
@@ -353,14 +354,17 @@ function reportCandidates(root, patterns) {
   return { files: [...found].sort(), errors };
 }
 
-/** 命令运行前各候选报告的标记（闸门在每个测试命令前取一份，命令后只收标记变了的）；读不出的候选不记。 */
+/**
+ * 命令运行前各候选报告的标记（闸门在每个测试命令前取一份，命令后只收标记变了的）。不存在的候选不记；
+ * 枚举或读状态出错时抛错（调用方把它当“基线不可用”：这条命令写了哪些报告无法确认，降级为命令级记录）。
+ */
 export function snapshotReports(root, patterns) {
   const marks = new Map();
-  for (const file of reportCandidates(root, patterns).files) {
-    try {
-      const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
-      if (stat?.isFile()) marks.set(file, signature(stat));
-    } catch { /* 读不出的候选不记，命令后照常处理 */ }
+  const { files, errors } = reportCandidates(root, patterns);
+  if (errors.length) throw Object.assign(new Error(errors[0].error), { code: errors[0].error });
+  for (const file of files) {
+    const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+    if (stat?.isFile()) marks.set(file, signature(stat));
   }
   return marks;
 }
@@ -388,11 +392,12 @@ function descriptorInside(fd, stat, { realRoot, root, file, inside }) {
     if (real !== null) return !real.endsWith(' (deleted)') && inside(real);
   }
   const rel = path.relative(path.resolve(root), file);
+  const there = path.join(realRoot, rel);
   const same = () => {
-    const there = fs.lstatSync(path.join(realRoot, rel), { bigint: true });
-    return there.dev === stat.dev && there.ino === stat.ino;
+    const found = fs.lstatSync(there, { bigint: true });
+    return found.dev === stat.dev && found.ino === stat.ino;
   };
-  return linkFree(realRoot, root, file) && same() && linkFree(realRoot, root, file);
+  return inside(there) && linkFree(realRoot, root, file) && same() && linkFree(realRoot, root, file);
 }
 
 /**
@@ -412,6 +417,11 @@ export function readReports(root, patterns, startedAt = -Infinity, { confine = f
   const out = [...errors];
   const flags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
   for (const file of files) {
+    // 配置来源的路径先在词法上排除越出仓库的候选（含 .. 和另一个盘符），不去探测、打开仓库外的文件
+    if (confine) {
+      const rel = path.relative(path.resolve(root), file);
+      if (rel === '' || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) continue;
+    }
     let fd = null;
     try {
       // 先看一眼是不是普通文件，省得去打开明显不是的；真正读的是下面打开后核对过的那个
@@ -436,8 +446,12 @@ export function snapshotConfiguredReports(root, config) {
   return snapshotReports(root, config.testReports);
 }
 
-/** 采集这条命令运行期间新写出或改写的报告（标记与 before 不同的；闸门在每个测试命令结束时调用）。 */
+/**
+ * 采集这条命令运行期间新写出或改写的报告（标记与 before 不同的；闸门在每个测试命令结束时调用）。
+ * before 为 null 表示命令前的基线不可用：无法确认哪些报告属于这条命令，返回一条读不出的记录（台账降级为命令级）。
+ */
 export function collectReports(root, config, before) {
+  if (before === null) return config.testReports.length ? [{ path: '（报告基线）', error: '命令前的报告基线读不出，无法确认归属' }] : [];
   return readReports(root, config.testReports, -Infinity, { confine: true, before });
 }
 
@@ -477,9 +491,14 @@ export function ledgerLockName(file) {
   let abs = path.resolve(file);
   for (let hops = 0; hops < 40; hops++) {
     let link = null;
-    try { if (fs.lstatSync(abs).isSymbolicLink()) link = fs.readlinkSync(abs); } catch { break; }
+    let base = path.dirname(abs);
+    try {
+      if (fs.lstatSync(abs).isSymbolicLink()) link = fs.readlinkSync(abs);
+      // 相对链接从链接所在目录的真实位置起算（目录本身可能是链接，.. 要在解析之后才折叠）
+      if (link !== null) base = fs.realpathSync(base);
+    } catch { break; }
     if (link === null) break;
-    abs = path.resolve(path.dirname(abs), link);
+    abs = path.resolve(base, link);
   }
   const rest = [];
   let current = abs;

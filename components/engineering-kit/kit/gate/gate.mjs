@@ -168,9 +168,9 @@ function runCommands(root, config, commands) {
   return { status: 0, log, batches };
 }
 
-/** 命令运行前报告的标记；取不到时按没有处理（命令后所有匹配的报告都算这条命令的）。 */
+/** 命令运行前报告的标记；取不到时返回 null（基线不可用，命令后不猜归属，台账记命令级）。 */
 function snapshot(root, config) {
-  try { return snapshotConfiguredReports(root, config); } catch { return new Map(); }
+  try { return snapshotConfiguredReports(root, config); } catch { return null; }
 }
 
 /** 采集这条命令运行期间新写出或改写的报告（与命令前标记不同的）；采集出错不影响测试结论（台账降级为命令级记录）。 */

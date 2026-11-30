@@ -1069,3 +1069,20 @@ test('F18 申报各代的清理：写风险登记失败时不清；读不出、�
   assert.ok(fs.existsSync(unreadable), '读不出的一代保留');
   assert.equal(fs.existsSync(stale), false, '确认针对别的失败提交与轮次的才清掉');
 });
+
+test('F23 有效的历史申报暂时读不出：风险登记替换成功后它仍在，恢复读取后已提交的旧登记还能收口（第 2 轮复审 M4）', async () => {
+  const { root } = midRounds();
+  const { head } = await fixAndRecord(root, 3);
+  const before = new Set(fs.readdirSync(prDir(root)));
+  must(await writeRisks(root, head, { fixedIn: ['code:M1=src/other.ts'], sharedSummary: ['code:M1=第二次的摘要'] }));
+  const generations = fs.readdirSync(prDir(root)).filter((n) => /^risks\.g[0-9a-f]{16}\.json$/.test(n) && !before.has(n));
+  assert.equal(generations.length, 1, '第二次 risks 把第一代（与已提交登记匹配的那一代）存成了历史代');
+  const read = fs.readFileSync;
+  fs.readFileSync = (p, ...rest) => {
+    if (String(p).endsWith(generations[0])) throw Object.assign(new Error('注入的读取失败（测试）'), { code: 'EBUSY' });
+    return read(p, ...rest);
+  };
+  try { must(await writeRisks(root, head, { fixedIn: ['code:M1=src/third.ts'], sharedSummary: ['code:M1=第三次的摘要'] })); } finally { fs.readFileSync = read; }
+  assert.ok(fs.existsSync(path.join(prDir(root), generations[0])), '读不出的有效历史代没有被当成过期删掉');
+  must(await closeRound(root, head));
+});

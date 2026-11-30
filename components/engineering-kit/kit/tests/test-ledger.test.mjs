@@ -942,7 +942,7 @@ test('F15 pytest 类名只按“整串”或“去掉末尾类名段”两种写
   write(root, 'tests.py', '# 与模块无关的同名前缀文件\n');
   commitAll(root, 'prefix file');
   assert.deepEqual(parseJUnit(pytestXml('tests.test_missing.TestA'), { root }).files.map((f) => f.file), ['（未知文件）']);
-  assert.deepEqual(parseJUnit(pytestXml('tests.test_a.TestA.Inner'), { root }).files.map((f) => f.file), ['tests/test_a.py'], '嵌套类也能去掉');
+  assert.deepEqual(parseJUnit(pytestXml('tests.test_a.TestA.TestInner'), { root }).files.map((f) => f.file), ['tests/test_a.py'], '嵌套类也能去掉');
 });
 
 test('F16 readReports 候选在检查后变成没有写入端的管道：不阻塞，同批正常报告照常返回', { skip: process.platform === 'win32' && '没有 FIFO' }, () => {
@@ -958,7 +958,15 @@ test('F16 readReports 候选在检查后变成没有写入端的管道：不阻�
     'import { readReports } from ' + JSON.stringify(mod) + ';',
     'const open = fs.openSync;',
     'let swapped = false;',
-    "fs.openSync = (p, ...rest) => { if (!swapped && String(p).endsWith('a.xml')) { swapped = true; fs.rmSync(p); spawnSync('mkfifo', [p]); } return open(p, ...rest); };",
+    "fs.openSync = (p, ...rest) => {",
+    "  if (!swapped && String(p).endsWith('a.xml')) {",
+    '    fs.rmSync(p);',
+    "    const made = spawnSync('mkfifo', [p]);",
+    "    if (made.status !== 0 || !fs.statSync(p).isFIFO()) { console.log(JSON.stringify({ error: 'mkfifo 没有创建出管道' })); process.exit(2); }",
+    '    swapped = true;',
+    '  }',
+    '  return open(p, ...rest);',
+    '};',
     "const out = readReports(process.argv[2], ['reports/*.xml'], -Infinity, { confine: true });",
     'console.log(JSON.stringify({ swapped, files: out.filter((r) => r.text).map((r) => r.path) }));',
   ].join('\n'));
@@ -967,4 +975,68 @@ test('F16 readReports 候选在检查后变成没有写入端的管道：不阻�
   const got = JSON.parse(r.stdout);
   assert.ok(got.swapped);
   assert.deepEqual(got.files.map((p) => path.basename(p)), ['b.xml']);
+});
+
+// ---------- 0.11.0 复审问题的回归：第 2 轮复审 ----------
+
+test('F19 配置来源的报告路径在词法上越出仓库（../ 开头）：不探测也不读，同批仓库内的报告照常返回', async () => {
+  const { readReports } = await lib();
+  const root = repoWithTests();
+  fs.mkdirSync(path.join(root, 'reports'), { recursive: true });
+  write(root, 'reports/a.xml', junit(tc('tests/a.test.mjs')));
+  const outside = junitDir({ 'o.xml': '<!-- OUTSIDE-MARKER --><testsuites/>' });
+  const escaping = slash(path.relative(root, path.join(outside, 'o.xml')));
+  assert.ok(escaping.startsWith('..'), escaping);
+  const out = readReports(root, [escaping, 'reports/a.xml'], -Infinity, { confine: true });
+  assert.deepEqual(out.map((r) => path.basename(r.path)), ['a.xml'], JSON.stringify(out));
+  assert.ok(!out.some((r) => String(r.text ?? '').includes('OUTSIDE-MARKER')));
+  const explicit = readReports(root, [path.join(outside, 'o.xml')], -Infinity, { confine: false });
+  assert.ok(explicit[0]?.text.includes('OUTSIDE-MARKER'), '显式 --junit 照旧可读仓库外');
+});
+
+test('F20 ledgerLockName：目录别名下指向尚不存在目标的相对链接，按别名解析之后的目录起算', async (t) => {
+  const { ledgerLockName } = await lib();
+  const dir = tmpDir('ekit-f20-');
+  const sub = path.join(dir, 'real', 'sub');
+  fs.mkdirSync(sub, { recursive: true });
+  const alias = path.join(dir, 'alias');
+  fs.symlinkSync(sub, alias, 'junction');
+  const link = path.join(alias, 'link.jsonl');
+  try {
+    fs.symlinkSync(path.join('..', 'target.jsonl'), link, 'file');
+  } catch (error) {
+    t.skip(`此平台建不了符号链接：${error.code}`);
+    return;
+  }
+  assert.equal(ledgerLockName(link), ledgerLockName(path.join(dir, 'real', 'target.jsonl')));
+});
+
+test('F21 报告基线：读不出基线时 collectReports 不猜归属，降级为读不出的记录；原地改写并还原修改时间的报告仍被认作改过', async () => {
+  const { snapshotReports, collectReports, readReports, buildEntries } = await lib();
+  const root = repoWithTests();
+  assert.throws(() => snapshotReports(root, ['reports/ok.xml', 'reports/bad\0.xml']), /./);
+  const degraded = collectReports(root, { testReports: ['reports/*.xml'] }, null);
+  assert.equal(degraded.length, 1);
+  assert.ok(degraded[0].error);
+  assert.ok(buildEntries({ ...BASE_ARGS, root, exitCode: 1, reports: degraded }).every((e) => e.file === null), '台账记命令级');
+  fs.mkdirSync(path.join(root, 'reports'), { recursive: true });
+  const report = path.join(root, 'reports', 'a.xml');
+  const xml = junit(tc('tests/a.test.mjs'));
+  fs.writeFileSync(report, xml);
+  const marks = snapshotReports(root, ['reports/*.xml']);
+  assert.equal(readReports(root, ['reports/*.xml'], -Infinity, { confine: true, before: marks }).length, 0, '没改过的不收');
+  const old = fs.statSync(report);
+  await new Promise((r) => setTimeout(r, 30));
+  fs.writeFileSync(report, xml.replace('t"', 'u"'));
+  fs.utimesSync(report, old.atime, old.mtime);
+  assert.equal(readReports(root, ['reports/*.xml'], -Infinity, { confine: true, before: marks }).length, 1, '同大小、同修改时间的原地改写也被认出');
+});
+
+test('F22 pytest 模块段首字母大写：只剥 Test 开头的类名段，别的大写段不被当成类名裁掉', async () => {
+  const { parseJUnit } = await lib();
+  const root = repoWithTests();
+  write(root, 'tests.py', '# 无关的同名前缀文件\n');
+  commitAll(root, 'prefix');
+  assert.deepEqual(parseJUnit(pytestXml('tests.Support.Helper'), { root }).files.map((f) => f.file), ['（未知文件）']);
+  assert.deepEqual(parseJUnit(pytestXml('tests.Support.TestA'), { root }).files.map((f) => f.file), ['（未知文件）'], 'tests/Support.py 不存在就不再往前截到 tests.py');
 });
