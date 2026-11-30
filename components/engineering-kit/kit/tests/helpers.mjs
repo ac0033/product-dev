@@ -218,4 +218,172 @@ export function mainSkipWorkflowTests({ test, assert, label, workflow, command, 
   if (tolerateMissing) {
     scenario('缺少套件脚本时继续运行', () => assert.match(skipStep(), /^\s*continue-on-error:\s*true\s*$/m));
   }
+
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+/** 块 1 的临时 PR。基准提交包含测试配置，被审提交含一处源文件改动。 */
+export function ciPrRepo(config = {}) {
+  const root = featureRepo({ reviewFlow: 'pr', reviewMinChars: 0, ...config });
+  write(root, 'src/feature.ts', SRC_HEADER + 'export const feature = 1;\n');
+  commitAll(root, '新增功能');
+  return { root, head: git(root, ['rev-parse', 'HEAD']).trim() };
+}
+
+export const greenCheck = { __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' };
+export const pendingCheck = { ...greenCheck, status: 'IN_PROGRESS', conclusion: '' };
+export function ciView(head, checks = [greenCheck], extra = {}) {
+  return { headRefOid: head, state: 'OPEN', isDraft: false, statusCheckRollup: checks, files: [{ path: 'src/feature.ts', additions: 2, deletions: 0 }], ...extra };
+}
+
+/** gh 的协议边界：只接受明确提供的子命令，保留原始参数供断言。 */
+export function ciGh(view, handlers = {}) {
+  const calls = [];
+  const gh = (args) => {
+    calls.push([...args]);
+    if (args[0] === 'pr' && args[1] === 'view') {
+      return { status: 0, stdout: JSON.stringify(typeof view === 'function' ? view(args) : view), stderr: '' };
+    }
+    if (args[0] === 'pr' && handlers[args[1]]) return handlers[args[1]](args);
+    throw new Error('意外的 gh 调用：' + args.join(' '));
+  };
+  return Object.assign(gh, { calls });
+}
+
+export function ciReviewOptions(root, head, kind = 'code', data = {}) {
+  const reviewedBase = git(root, ['merge-base', 'main', head]).trim();
+  const report = reviewData({ kind, reviewedCommit: head, reviewedBase, ...data });
+  return { root, pr: '7', kind, verdict: report.verdict, reviewer: 'feature-dev:code-reviewer',
+    summary: '已核对本次改动', reportPath: reviewDataFile(report), gh: ciGh(ciView(head)) };
+}
+
+/** Git 引用直接反映实际持有的套件锁。 */
+export function heldLocks(root) {
+  return git(root, ['for-each-ref', '--format=%(refname:strip=3)', 'refs/engineering-gate/locks/']).trim().split(/\s+/).filter(Boolean).sort();
+}
+
+/** 虚拟时钟；超过约定轮数就报错，防止轮询回归把测试挂死。 */
+export function ciClock(limit = 24) {
+  let elapsed = 0;
+  const sleeps = [];
+  return { sleeps, now: () => elapsed, sleep(ms) {
+    if (!(ms > 0) || sleeps.length >= limit) throw new Error('CI 轮询没有在预期上限内结束');
+    elapsed += ms;
+    sleeps.push(ms);
+  } };
+}
+
+/** 作为独立 Node 进程的预加载脚本运行，真实 CLI 的 gh、CI 时钟都留在本地。 */
+function installCliFixture() {
+  const cp = require('node:child_process');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const timers = require('node:timers');
+  const promises = require('node:timers/promises');
+  const settings = JSON.parse(process.env.EK_TEST_CLI);
+  const originalSpawn = cp.spawnSync;
+  const clockStart = Date.now.bind(Date);
+  let elapsed = 0;
+  let viewIndex = 0;
+  Date.now = () => clockStart() + elapsed;
+  const advance = (ms) => {
+    elapsed += ms;
+    if (elapsed > 7200000) throw new Error('超过测试轮询上限');
+  };
+  // 只在报告已落盘、原 PR 锁仍被占用时加速登记重试，保留执行器的真实超时。
+  const virtualDelay = (ms) => {
+    if (ms === 20000) return ms;
+    const published = process.env.EK_TEST_PUBLISHED;
+    if (published && ms >= 20 && ms <= 60 && fs.existsSync(published)) {
+      fs.appendFileSync(settings.log, JSON.stringify({ retryMs: ms }) + '\n');
+      return 15000;
+    }
+    return 0;
+  };
+  const atomicsWait = Atomics.wait;
+  Atomics.wait = (...args) => {
+    const delta = virtualDelay(args[3]);
+    if (delta) { advance(delta); return 'timed-out'; }
+    return atomicsWait(...args);
+  };
+  const originalTimeout = timers.setTimeout;
+  globalThis.setTimeout = timers.setTimeout = (fn, ms, ...args) => {
+    const delta = virtualDelay(ms);
+    if (delta) { advance(delta); return originalTimeout(fn, 0, ...args); }
+    return originalTimeout(fn, ms, ...args);
+  };
+  const promiseTimeout = promises.setTimeout;
+  promises.setTimeout = (ms, ...args) => {
+    const delta = virtualDelay(ms);
+    if (delta) { advance(delta); return Promise.resolve(args[0]); }
+    return promiseTimeout(ms, ...args);
+  };
+  cp.spawnSync = (cmd, args, opts) => {
+    const barrier = process.env.EK_TEST_LOCK_BARRIER;
+    const role = process.env.EK_TEST_LOCK_ROLE;
+    if (barrier && role === 'consistency' && /^git(?:\.exe)?$/i.test(path.basename(cmd))
+        && args.some((s) => s.includes('refs/engineering-gate/locks/pr-7')) && fs.existsSync(path.join(barrier, 'held'))) {
+      fs.writeFileSync(path.join(barrier, 'contender'), '1');
+    }
+    if (!/^gh(?:\.exe)?$/i.test(path.basename(cmd))) return originalSpawn(cmd, args, opts);
+    const refs = originalSpawn('git', ['for-each-ref', '--format=%(refname:strip=3)', 'refs/engineering-gate/locks/'],
+      { cwd: process.cwd(), encoding: 'utf8' });
+    if (refs.status !== 0) throw new Error(refs.stderr);
+    const locks = refs.stdout.trim().split(/\s+/).filter(Boolean);
+    if (barrier && role === 'code' && args[1] === 'view' && locks.includes('pr-7')) {
+      fs.writeFileSync(path.join(barrier, 'held'), '1');
+      const end = clockStart() + 20000;
+      while (!fs.existsSync(path.join(barrier, 'contender'))) {
+        if (clockStart() > end) throw new Error('另一项登记没有进入取锁阶段');
+        atomicsWait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      }
+      atomicsWait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+    }
+    const reportFile = process.env.EK_TEST_REPORT_READY;
+    const published = reportFile ? fs.existsSync(reportFile) : undefined;
+    fs.appendFileSync(settings.log, JSON.stringify({ args, locks, published }) + '\n');
+    if (args[0] === 'pr' && args[1] === 'view') {
+      const view = published === false ? settings.views[0]
+        : locks.includes('pr-7') && settings.lockedView ? settings.lockedView
+        : settings.views[Math.min(viewIndex++, settings.views.length - 1)];
+      return { status: 0, stdout: JSON.stringify(view), stderr: '' };
+    }
+    if (args[0] === 'pr' && args[1] === 'merge') return { status: 0, stdout: '', stderr: '' };
+    throw new Error('未预期的 gh 调用：' + args.join(' '));
+  };
+  require('node:module').syncBuiltinESMExports();
+}
+
+export function ciCli(root, entry, args, views, { lockedView, env = {} } = {}) {
+  return ciCliCommand(root, entry, args, views, { lockedView, env }).sync();
+}
+
+export function ciCliCommand(root, entry, args, views, { lockedView, env = {} } = {}) {
+  const dir = tmpDir('ekit-ci-cli-');
+  const preload = path.join(dir, 'fake.cjs');
+  const log = path.join(dir, 'calls.jsonl');
+  fs.writeFileSync(preload, '(' + installCliFixture.toString() + ')();');
+  const cli = fileURLToPath(new URL('../gate/' + entry + '.mjs', import.meta.url));
+  const argv = ['--require', preload, cli, ...args];
+  const options = {
+    cwd: root, encoding: 'utf8', timeout: 120000,
+    env: { ...process.env, ...env, EK_TEST_CLI: JSON.stringify({ views, lockedView, log }) },
+  };
+  const result = (status, stdout, stderr) => {
+    const calls = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line)) : [];
+    return { status, message: stdout + stderr, calls };
+  };
+  return {
+    sync() {
+      const proc = spawnSync(process.execPath, argv, options);
+      if (proc.error) throw proc.error;
+      return result(proc.status, proc.stdout, proc.stderr);
+    },
+    run() {
+      return new Promise((resolve, reject) => execFile(process.execPath, argv, options, (err, stdout, stderr) => {
+        if (err && (typeof err.code !== 'number' || err.killed)) reject(err);
+        else resolve(result(err?.code ?? 0, stdout, stderr));
+      }));
+    },
+  };
 }
