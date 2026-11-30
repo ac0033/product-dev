@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { ciStatus } from '../gate/lib.mjs';
 import { tmpDir, write } from './helpers.mjs';
 
 const script = fileURLToPath(new URL('../gate/main-skip.mjs', import.meta.url));
@@ -146,6 +147,16 @@ test('B10：gh 抛出查询异常时仍返回不跳过', async () => {
 test('B10：同名必需检查至少有一项 success 或 skipped 就满足要求', async () => {
   const result = await decide(runList(check('linux', 'neutral'), check('linux', 'skipped'), check('windows')));
   assert.equal(result.skip, true, result.reason);
+});
+
+test('R3 C-M4：同一必需检查只有 skipped 时主干跳测、PR 合并拒绝', async () => {
+  const required = ['windows'];
+  const runs = [check('windows', 'skipped')];
+  const main = await decide(runList(...runs), required);
+  assert.equal(main.skip, true, main.reason);
+  assert.match(main.reason, /1 项 CheckRun/);
+  const pr = ciStatus(runs.map((run) => ({ ...run, __typename: 'CheckRun' })), required);
+  assert.match(pr.problems.join(' '), /必需检查没有成功.*windows.*SKIPPED/i);
 });
 
 function cli(args, overrides) {

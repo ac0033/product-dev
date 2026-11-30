@@ -3,7 +3,7 @@
 // 测试与复审记录是不是针对这份内容、这个基准提交做的（绑定）。范围只有一个口径（gateScope）：
 // 配置、豁免表和套件脚本永远在范围内。判定依据不由被审分支决定，在 loadConfig 一处得出：基准分支设置（base）取默认主干上的配置，
 // 判定策略字段（含复审轮次、收口方式和风险登记路径，见 POLICY_KEYS）取基准提交上的配置。
-// 基准跟踪引用按 fetch refspec 反推唯一的远端分支。等 CI 时绑定最终提交，按剩余预算限时查询。
+// 基准跟踪引用只认唯一远端的标准配置。等 CI 时绑定最终提交，用单调时钟计时，查询超过剩余预算就终止。
 // 复审记录沿第一父链逐步验证，仅干净合入主干需要 git 计算合并树。
 // 锁、记录与计算合并树产生的对象都写在 git 目录里，
 // 不污染工作区。测试与推送前复审记录放在各工作树自己的 git 目录（互不覆盖）；全局锁与 PR 审查记录（pr 流程）
@@ -267,41 +267,47 @@ export function resolveBase(root, base) {
   throw new Error('无法自动识别基准分支（试过 origin/HEAD、origin/main、origin/master、main、master），请在 engineering.config.json 的 modules.gate.base 写明');
 }
 
-/** 按 fetch refspec 的目标反推完整源引用。精确引用按字面匹配，通配映射保留星号匹配的整个片段。 */
-function sourceRef(spec, fullRef) {
-  const pair = /^\+?([^:]+):([^:]+)$/.exec(spec);
-  if (!pair) return null;
-  const [, source, target] = pair;
-  const parts = target.split('*');
-  if (parts.length === 1) return target === fullRef && !source.includes('*') ? source : null;
-  if (parts.length !== 2 || source.split('*').length !== 2) return null;
-  const [prefix, suffix] = parts;
-  if (!fullRef.startsWith(prefix) || !fullRef.endsWith(suffix) || fullRef.length < prefix.length + suffix.length) return null;
-  return source.replace('*', () => fullRef.slice(prefix.length, fullRef.length - suffix.length));
+/** 只核对 fetch refspec 的目标。Git 的目标至多含一个星号，负 refspec 没有目标。 */
+function writesTrackingRef(spec, fullRef) {
+  const colon = spec.indexOf(':');
+  if (colon < 0 || spec.startsWith('^')) return false;
+  const target = spec.slice(colon + 1);
+  const star = target.indexOf('*');
+  if (star < 0) return target === fullRef;
+  return fullRef.length >= target.length - 1 &&
+    fullRef.startsWith(target.slice(0, star)) && fullRef.endsWith(target.slice(star + 1));
 }
 
-/** 从完整跟踪引用反查 { remote, branch }；未命中、命中多条或分支为 HEAD 时拒绝。 */
+/** 从标准跟踪引用取 { remote, branch }。非唯一标准配置、其他远端写入同一引用或无法确定分支时抛错。 */
 export function splitRemoteRef(root, fullRef) {
-  if (!fullRef.startsWith('refs/remotes/')) throw new Error('不是完整的远端跟踪引用：' + fullRef);
+  const invalid = (why) => new Error(`远端跟踪引用 ${fullRef}：${why}。请在 modules.gate.base 写成 refs/heads/<分支名>，或把该远端的 fetch refspec 改回标准形式`);
+  if (typeof fullRef !== 'string' || !fullRef.startsWith('refs/remotes/')) throw invalid('不是完整的远端跟踪引用');
   const listed = git(root, ['remote']);
-  if (!listed.ok) throw new Error('无法列出基准分支的远端：' + listed.err.trim());
-  const matches = [];
+  if (!listed.ok) throw invalid('无法列出基准分支的远端：' + listed.err.trim());
+
+  const candidates = [];
+  const otherWriters = [];
   for (const remote of listed.out.trim().split(/\r?\n/).filter(Boolean)) {
-    const specs = git(root, ['config', '--get-all', `remote.${remote}.fetch`]);
-    if (!specs.ok && specs.err) throw new Error(`无法读取远端 ${remote} 的 fetch refspec：${specs.err.trim()}`);
-    for (const spec of specs.out.trim().split(/\r?\n/)) {
-      const source = sourceRef(spec, fullRef);
-      if (source?.startsWith('refs/heads/') && source !== 'refs/heads/') {
-        matches.push({ remote, branch: source.slice('refs/heads/'.length) });
-      }
+    const config = spawnSync('git', ['config', '--null', '--get-all', `remote.${remote}.fetch`], { cwd: root, encoding: 'utf8' });
+    // --get-all 在没有这个配置键时退出 1；其他读取失败都不能当作没有映射。
+    if (config.error || (config.status !== 0 && config.status !== 1) || (config.status === 1 && config.stderr)) {
+      throw invalid(`无法读取远端 ${remote} 的 fetch refspec：${config.error?.message || config.stderr?.trim() || 'git 未正常退出'}`);
+    }
+    const specs = config.stdout.split('\0').slice(0, -1);
+    const prefix = `refs/remotes/${remote}/`;
+    const standard = `refs/heads/*:${prefix}*`;
+    if (fullRef.startsWith(prefix) && specs.length === 1 && (specs[0] === standard || specs[0] === '+' + standard)) {
+      candidates.push({ remote, branch: fullRef.slice(prefix.length) });
+    } else if (specs.some((spec) => writesTrackingRef(spec, fullRef))) {
+      otherWriters.push(remote);
     }
   }
-  if (matches.length !== 1) {
-    const hits = matches.map(({ remote, branch }) => `${remote} → refs/heads/${branch}`).join('、');
-    throw new Error(`远端跟踪引用 ${fullRef} 命中的映射：${hits || '无'}。无法唯一确定，请在 modules.gate.base 写成 refs/heads 形式的分支名或修正 fetch refspec`);
-  }
-  if (matches[0].branch === 'HEAD') throw new Error('无法确定远端 HEAD 指向的基准分支：' + fullRef);
-  return matches[0];
+  if (!candidates.length) throw invalid('没有匹配的远端使用唯一一条标准配置');
+  if (candidates.length > 1) throw invalid('多个远端的标准配置写入同一引用：' + candidates.map((item) => item.remote).join('、'));
+  if (otherWriters.length) throw invalid('有别的映射写入同一引用：' + otherWriters.join('、'));
+  const [candidate] = candidates;
+  if (!candidate.branch || candidate.branch === 'HEAD') throw invalid('分支名为空或为 HEAD，无法确定基准分支');
+  return candidate;
 }
 
 /**
@@ -643,7 +649,7 @@ export function acquireLock(root, maxAgeMinutes = 90) {
 
 /** 在仓库根运行 gh，返回 spawnSync 的结果；传入 timeoutMs 时限制子进程用时。 */
 export function defaultGh(args, cwd, { timeoutMs } = {}) {
-  return spawnSync('gh', args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs });
+  return spawnSync('gh', args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs, killSignal: 'SIGKILL' });
 }
 
 /** 透传调用选项并返回 gh 的标准输出；超时抛 EK_GH_TIMEOUT，其余失败报告原始原因。 */
@@ -753,6 +759,11 @@ export function readPr(root, pr, gh, requiredChecks = [], opts) {
   return { state: j.state, baseRef: j.baseRefName ?? null, url: j.url ?? null, draft: j.isDraft === true, head: j.headRefOid, checkCount: j.statusCheckRollup?.length ?? 0, ciProblems: ci.problems, ci };
 }
 
+/** 返回单调时钟的毫秒数，用于计算等待期限，系统校时不影响剩余预算。 */
+export function monotonicMs() {
+  return Number(process.hrtime.bigint() / 1000000n);
+}
+
 /** PR 等待 CI 的默认分钟数。 */
 export const CI_WAIT_DEFAULT_MINUTES = 90;
 /** 同一提交的 CI 轮询间隔（毫秒）。 */
@@ -776,7 +787,7 @@ export function draftHint(pr) {
 
 /** 在 PR 锁外限时查询指定提交。返回最后读到的状态（首查超时为 null）、停止原因和说明；其他查询错误抛出。 */
 export function waitForCi({ root, pr, gh = defaultGh, requiredChecks, minutes = CI_WAIT_DEFAULT_MINUTES,
-  expectHead, sleep = sleepMs, now = Date.now, pollMs = CI_POLL_MS, emptyGraceMs = CI_EMPTY_GRACE_MS,
+  expectHead, sleep = sleepMs, now = monotonicMs, pollMs = CI_POLL_MS, emptyGraceMs = CI_EMPTY_GRACE_MS,
   log = (line) => process.stderr.write(line + '\n') }) {
   const start = now();
   const limit = parseWaitCi(minutes) * 60000;
@@ -788,7 +799,7 @@ export function waitForCi({ root, pr, gh = defaultGh, requiredChecks, minutes = 
     const remaining = limit - (now() - start);
     if (remaining <= 0) return timeout('等待时间已到上限');
     try {
-      st = readPr(root, pr, gh, requiredChecks, { timeoutMs: Math.max(1000, Math.ceil(remaining)) });
+      st = readPr(root, pr, gh, requiredChecks, { timeoutMs: Math.max(1, Math.ceil(remaining)) });
     } catch (e) {
       if (e.code === 'EK_GH_TIMEOUT') return timeout('CI 查询在剩余预算内没有返回');
       throw e;

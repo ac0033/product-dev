@@ -176,7 +176,7 @@ test('R2 C-M1：读取 PR 的 url，旧响应返回 null', () => {
   }
 });
 
-test('R2 C-M2：查询收到剩余预算，最少一秒，预算耗尽后不再查询', () => {
+test('R3 C-M2：查询收到剩余预算，最后 500 毫秒不抬高，耗尽后不再查询', () => {
   const clock = ciClock();
   const budgets = [];
   const gh = (args, cwd, opts) => {
@@ -185,8 +185,19 @@ test('R2 C-M2：查询收到剩余预算，最少一秒，预算耗尽后不再�
   };
   const result = lib.waitForCi({ root, pr: '7', minutes: 0.675, gh, ...clock, log() {} });
   assert.equal(result.reason, 'timeout');
-  assert.deepEqual(budgets, [40500, 20500, 1000]);
+  assert.deepEqual(budgets, [40500, 20500, 500]);
   assert.match(result.lines.join(' '), /unit/);
+});
+
+test('R3 K-M1：系统时间跳变不影响默认 CI 等待预算', (t) => {
+  let wall = 0;
+  t.mock.method(Date, 'now', () => wall);
+  const gh = ciGh(() => {
+    wall += 60001;
+    return ciView(A);
+  });
+  const result = lib.waitForCi({ root, pr: '7', gh, minutes: 1, log() {} });
+  assert.equal(result.ok, true, result.lines.join(' '));
 });
 
 test('R2 C-M2：CI 查询超时返回 timeout，其他查询错误照常抛出', () => {

@@ -285,9 +285,11 @@ function installCliFixture() {
   const settings = JSON.parse(process.env.EK_TEST_CLI);
   const originalSpawn = cp.spawnSync;
   const clockStart = Date.now.bind(Date);
+  const monotonicStart = process.hrtime.bigint;
   let elapsed = 0;
   let viewIndex = 0;
   Date.now = () => clockStart() + elapsed;
+  process.hrtime.bigint = () => monotonicStart() + BigInt(elapsed) * 1000000n;
   const advance = (ms) => {
     elapsed += ms;
     if (elapsed > 7200000) throw new Error('超过测试轮询上限');
@@ -340,6 +342,14 @@ function installCliFixture() {
         atomicsWait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
       }
       atomicsWait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+    }
+    if (process.env.EK_TEST_BLOCK_CI && opts.timeout && args[1] === 'view') {
+      const start = clockStart();
+      const blocked = originalSpawn(process.execPath,
+        ['-e', "process.on('SIGTERM', () => {}); setTimeout(() => {}, 8000)"], opts);
+      fs.appendFileSync(settings.log, JSON.stringify({ args, locks, timeout: opts.timeout,
+        killSignal: opts.killSignal, elapsed: clockStart() - start, error: blocked.error?.code }) + '\n');
+      return blocked;
     }
     const reportFile = process.env.EK_TEST_REPORT_READY;
     const published = reportFile ? fs.existsSync(reportFile) : undefined;
