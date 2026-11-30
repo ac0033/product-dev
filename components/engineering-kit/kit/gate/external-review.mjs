@@ -9,7 +9,7 @@
 //     共用的 .git/config 里别的分支的上游跟踪项（branch.<名>.merge / description，以及指向已配置远端名的 branch.<名>.remote）的变化不算，当前分支的 remote、merge 照算
 //     （本机别的会话 push -u 会写它们，见 configFingerprint），其余配置键（含 branch.*.pushRemote、指向地址的 remote）与钩子目录照旧核对。
 //   - 代码按发现确定结论。结构化数据和输入分别保存指纹，可登记时附 Markdown 报告供人阅读。
-//     登记只使用过指纹核对的数据快照；中高风险由主对话核对证据后补登。
+//     登记只使用过指纹核对的数据快照；中高风险由主对话核对证据后补登。等待 CI 查询失败时保留报告并提示补登命令。
 //   - 实际模型拿不到时留空，不用请求模型冒充；拿不到实际模型或与请求不符时不可登记。
 // 配置分层：项目公开配置（基准提交上的 engineering.config.json 的 modules.review.externalExecutors）只列允许的执行器名；
 //   本机配置（默认 ~/.engineering-kit/external-review.json，或环境变量 EK_EXTERNAL_REVIEW_CONFIG 指定，不能放在仓库里）
@@ -1000,8 +1000,14 @@ function registerWhenReady(report, minutes) {
   if (minutes != null) {
     const { root, pr, gh, headSha } = report;
     if (pr == null) return { ok: false, message: 'pre-push 不接受 --wait-ci，等待 CI 需要 --pr' };
-    const waited = waitForCi({ root, pr: prNumber(pr), gh, expectHead: headSha, minutes, requiredChecks: loadConfig(root).requiredChecks });
-    if (!waited.ok) return { ok: false, message: waited.lines.join('\n') };
+    const no = prNumber(pr);
+    const { requiredChecks } = loadConfig(root);
+    try {
+      const waited = waitForCi({ root, pr: no, gh, expectHead: headSha, minutes, requiredChecks });
+      if (!waited.ok) return { ok: false, message: waited.lines.join('\n') };
+    } catch (error) {
+      return { ok: false, message: '等待 CI 时查询失败：' + error.message };
+    }
   }
   return registerReport(report);
 }
