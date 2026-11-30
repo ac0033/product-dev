@@ -984,7 +984,7 @@ test('M3 写完新一代本机申报、还没替换风险登记时进程退出�
   ].join(NL));
   const r = spawnSync(process.execPath, [script, root], { encoding: 'utf8' });
   assert.equal(r.status, 9, r.stderr);
-  assert.ok(fs.existsSync(path.join(prDir(root), 'risks.prev.json')), '上一代申报落盘保留');
+  assert.ok(fs.readdirSync(prDir(root)).some((n) => /^risks\.g[0-9a-f]{16}\.json$/.test(n)), '上一代申报落盘保留');
   must(await closeRound(root, head));
 });
 
@@ -1007,4 +1007,42 @@ test('M3 清理暂存文件出错不会盖过原来的错误和恢复提示（PR
   assert.equal(res.ok, false);
   assert.match(msgOf(res), /注入的风险登记写入失败/);
   assert.doesNotMatch(msgOf(res), /注入的暂存清理失败/);
+});
+
+// ---------- 0.11.0 复审问题的回归（dsh 同步 0.7.0 时 Codex 复审查出） ----------
+
+/** 在子进程里运行 risks，到替换风险登记那一步时退出（模拟被终止），返回退出码。 */
+function interruptedRisks(root, summary) {
+  const mod = new URL('../gate/review.mjs', import.meta.url).href;
+  const script = path.join(tmpDir('ekit-exit-'), 'exit.mjs');
+  fs.writeFileSync(script, [
+    "import fs from 'node:fs';",
+    'import { writeRisks } from ' + JSON.stringify(mod) + ';',
+    'const original = fs.renameSync;',
+    "fs.renameSync = (from, to) => { if (String(to).endsWith('review-risks.jsonl')) process.exit(9); return original(from, to); };",
+    "writeRisks({ root: process.argv[2], pr: '7', fixedIn: ['code:M1=src/other.ts'], sharedSummary: ['code:M1=' + process.argv[3]] });",
+  ].join(NL));
+  return spawnSync(process.execPath, [script, root, summary], { encoding: 'utf8' });
+}
+
+test('F11 连续两次 risks 都在替换风险登记前中断：仍与已提交风险登记匹配的那一代申报还在，照常收口', async () => {
+  const { root } = midRounds();
+  const { head } = await fixAndRecord(root, 3);
+  assert.equal(interruptedRisks(root, '第二次的摘要').status, 9);
+  assert.equal(interruptedRisks(root, '第三次的摘要').status, 9);
+  must(await closeRound(root, head));
+});
+
+test('F12 待推送历史里有 fixedIn 带重复路径的 0.10.0 旧格式行：risks 仍点出那个提交', async () => {
+  const { root } = midRounds();
+  const legacy = { pr: '3', commit: 'a'.repeat(40), round: 1, kind: 'code', id: 'M5', severity: 'medium', location: 'src/x.ts:1', problem: '带重复路径的原文', reason: '理由', fix: '改法', status: '已修、未再复审', fixedIn: ['src/x.ts', 'src/x.ts'] };
+  write(root, REG, JSON.stringify(legacy) + NL);
+  commitAll(root, 'legacy with duplicate paths');
+  const legacyCommit = headOf(root);
+  fs.rmSync(path.join(root, REG));
+  commitAll(root, 'cleaned');
+  const fix = fixCommit(root, 3);
+  const w = must(await writeRisks(root, fix));
+  assert.ok(msgOf(w).includes(legacyCommit.slice(0, 12)), msgOf(w));
+  assert.ok(!msgOf(w).includes('带重复路径的原文'));
 });

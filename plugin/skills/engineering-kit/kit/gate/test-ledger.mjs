@@ -25,8 +25,10 @@ function fileName(value, root) {
 
 function owningFile(attrs, suite, root) {
   if (attrs.file || suite.file) return fileName(attrs.file || suite.file, root);
-  const pythonFile = attrs.classname && attrs.classname.replaceAll('.', '/') + '.py';
-  for (const guess of [suite.name, attrs.classname, pythonFile]) {
+  // pytest 的 classname 是点分模块名，类方法用例后面还带测试类名（tests.test_a.TestA）：从整串开始逐段去掉末尾，找到存在的模块文件
+  const parts = attrs.classname ? attrs.classname.split('.') : [];
+  const pythonFiles = parts.map((_, i) => parts.slice(0, parts.length - i).join('/') + '.py');
+  for (const guess of [suite.name, attrs.classname, ...pythonFiles]) {
     if (!guess) continue;
     const rel = fileName(guess, root);
     if (path.win32.isAbsolute(rel) || rel === '..' || rel.startsWith('../')) continue;
@@ -280,13 +282,19 @@ export function buildReport(entries, { now = Date.now(), sinceDays = null, stale
   if (!entries.length && testFiles === null) return { empty: true };
   const byFile = new Map(), byLayer = new Map();
   const commandLevel = { count: 0, notes: Object.create(null) };
+  const unattributed = { count: 0, pass: 0, fail: 0, skip: 0 };
   for (const { file, layer, result, note } of recent) {
     if (file === null) {
       commandLevel.count++;
       commandLevel.notes[note] = (commandLevel.notes[note] ?? 0) + 1;
       continue;
     }
-    if (file === UNKNOWN) continue;
+    if (file === UNKNOWN) {
+      // 归属不到文件的用例不进文件和层级统计，但失败不能在报告里消失：单列出来
+      unattributed.count++;
+      unattributed[result]++;
+      continue;
+    }
     if (!byFile.has(file)) byFile.set(file, { file, pass: 0, fail: 0, skip: 0 });
     byFile.get(file)[result]++;
     if (!byLayer.has(layer)) byLayer.set(layer, { name: layer, files: new Set(), runs: 0, failures: 0 });
@@ -299,7 +307,7 @@ export function buildReport(entries, { now = Date.now(), sinceDays = null, stale
   const layers = [...byLayer.values()].map((l) => ({ ...l, files: l.files.size, failureRate: l.failures / l.runs }));
   const report = { count: recent.length, alwaysPass: files.filter((f) => f.pass && !f.fail && !f.skip).map((f) => f.file),
     alwaysFail: files.filter((f) => f.fail && !f.pass && !f.skip).map((f) => f.file),
-    flaky: files.filter((f) => f.pass && f.fail), layers, commandLevel, windowEmpty: !recent.length };
+    flaky: files.filter((f) => f.pass && f.fail), layers, commandLevel, unattributed, windowEmpty: !recent.length };
   if (testFiles !== null) {
     // 长期未运行按全部历史算，不受时间窗口限制：窗口里没有记录时也照样列出
     const active = new Set(entries.filter((e) => Date.parse(e.at) >= time - staleDays * DAY).map((e) => e.file));
@@ -318,6 +326,7 @@ export function formatReport(report) {
   section('时过时不过', report.flaky.map((f) => `${f.file}（通过 ${f.pass} 次、失败 ${f.fail} 次）`));
   section('各层测试', report.layers.map((l) => `${l.name}：${l.files} 个文件，运行 ${l.runs} 次，失败 ${l.failures} 次，失败率 ${(l.failureRate * 100).toFixed(1)}%`));
   if (report.untriggered) section('长期未运行', report.untriggered);
+  if (report.unattributed?.count) lines.push(`未归属文件的记录 ${report.unattributed.count} 条（通过 ${report.unattributed.pass}、失败 ${report.unattributed.fail}、跳过 ${report.unattributed.skip}）：报告里的用例找不到对应的测试文件，检查 JUnit 的 file 属性或 testsuite 名称`);
   section(`命令级记录 ${report.commandLevel.count} 条`, Object.entries(report.commandLevel.notes).map(([note, n]) => `${note}：${n} 条`));
   return lines.join('\n');
 }
@@ -326,38 +335,54 @@ export function formatReport(report) {
  * 收集与 glob 或字面路径匹配的 JUnit 文件。闸门可用 startedAt 排除旧报告。confine 为 true（报告路径来自项目配置）时，
  * 只收真实路径在仓库根之内的文件（不跟着符号链接读到仓库外）；命令行显式给的 --junit 不受此限。
  * 返回 [{ path, text }]；匹配到但读不出的返回 { path, error }（错误码），读的过程中消失的文件当作没找到。
+ * 每个候选单独处理：先打开，再对已打开的文件描述符核对（普通文件、修改时间、与真实路径上的是同一个文件），读的就是核对过的那个文件；
+ * 单个候选出错只单列它，不放弃整批。
  */
 export function readReports(root, patterns, startedAt = -Infinity, { confine = false } = {}) {
-  const files = new Set();
+  const found = new Set();
   const realRoot = confine ? fs.realpathSync(root) : null;
   const inside = (file) => {
     const rel = path.relative(realRoot, file);
     return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
   };
+  const out = [];
+  const fail = (file, error) => out.push({ path: file, error: error.code ?? error.message });
   for (const pattern of patterns) {
     const normalized = pattern.replaceAll('\\', '/');
-    const candidates = /[*?[\]{}]|[!+@]\(/.test(normalized) ? fs.globSync(normalized, { cwd: root }) : [normalized];
-    for (const candidate of candidates) {
-      const file = path.resolve(root, candidate);
-      const stat = fs.statSync(file, { throwIfNoEntry: false });
-      if (!stat?.isFile() || stat.mtimeMs < startedAt) continue;
-      if (confine) {
-        let real;
-        try { real = fs.realpathSync(file); } catch { continue; }
-        if (!inside(real)) continue;
-      }
-      files.add(file);
+    let candidates;
+    try { candidates = /[*?[\]{}]|[!+@]\(/.test(normalized) ? fs.globSync(normalized, { cwd: root }) : [normalized]; } catch (error) {
+      fail(normalized, error);
+      continue;
     }
+    for (const candidate of candidates) found.add(path.resolve(root, candidate));
   }
-  const out = [];
-  for (const file of [...files].sort()) {
+  for (const file of [...found].sort()) {
+    let fd = null;
     try {
-      out.push({ path: file, text: fs.readFileSync(file, 'utf8') });
+      // 先看一眼是不是普通文件：不去打开管道之类的特殊文件（打开可能阻塞）；真正读的是下面打开后核对过的那个
+      if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) continue;
+      fd = fs.openSync(file, 'r');
+      const stat = fs.fstatSync(fd, { bigint: true });
+      if (!stat.isFile() || Number(stat.mtimeMs) < startedAt) continue;
+      if (confine) {
+        // 打开之后再核对：真实路径在仓库内，且那里的文件就是已打开的这个（检查与打开之间被换掉的路径过不了这一关）
+        const real = fs.realpathSync(file);
+        const there = fs.statSync(real, { bigint: true });
+        if (!inside(real) || there.dev !== stat.dev || there.ino !== stat.ino) continue;
+      }
+      out.push({ path: file, text: fs.readFileSync(fd, 'utf8') });
     } catch (error) {
-      if (error.code !== 'ENOENT') out.push({ path: file, error: error.code ?? error.message });
+      if (error.code !== 'ENOENT' && error.code !== 'EISDIR') fail(file, error);
+    } finally {
+      if (fd !== null) try { fs.closeSync(fd); } catch { /* 关闭失败不影响已读到的内容 */ }
     }
   }
-  return out;
+  return out.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+/** 采集配置的 testReports 里 startedAt 之后写出的报告（闸门在每个测试命令结束时调用）。 */
+export function collectReports(root, config, startedAt) {
+  return readReports(root, config.testReports, startedAt, { confine: true });
 }
 
 /**
@@ -366,23 +391,47 @@ export function readReports(root, patterns, startedAt = -Infinity, { confine = f
  */
 export function recordTests({ root, config, patterns = config.testReports, startedAt, exitCode, source = 'local',
   commit, mode = 'full', os: system = { linux: 'linux', win32: 'windows', darwin: 'macos' }[process.platform] ?? null,
-  changed = [], runId, out }) {
+  changed = [], runId, out, batches }) {
   const defaultId = source === 'ci' && process.env.GITHUB_RUN_ID
     ? `ci-${process.env.GITHUB_RUN_ID}-${process.env.GITHUB_RUN_ATTEMPT ?? 1}-${system}` : `${source}-${randomUUID()}`;
   const confine = patterns === config.testReports;
-  const entries = buildEntries({ root, reports: readReports(root, patterns, startedAt, { confine }), testReportsConfigured: patterns.length > 0,
-    testLayers: config.testLayers, exitCode, source, commit: commit === undefined ? headInfo(root).headSha : commit, mode,
-    os: system, changed, at: new Date().toISOString(), runId: runId ?? defaultId });
+  const common = { root, testReportsConfigured: patterns.length > 0, testLayers: config.testLayers, source,
+    commit: commit === undefined ? headInfo(root).headSha : commit, mode, os: system, changed, at: new Date().toISOString(), runId: runId ?? defaultId };
+  // batches：每个测试命令（分组）结束时各自采集的报告和退出码；各分组写同一个报告路径时，前面分组的用例不会被后面覆盖
+  const entries = batches
+    ? batches.flatMap((b) => buildEntries({ ...common, reports: b.reports, exitCode: b.exitCode }))
+    : buildEntries({ ...common, reports: readReports(root, patterns, startedAt, { confine }), exitCode });
   // 写入端与读取端用同一套字段校验：写得进去的行，report 一定读得出
   for (const entry of entries) {
     const why = entryProblem(entry);
     if (why) throw new Error(`台账条目不合格（${why}），本次不写`);
   }
-  // 检查文件末尾和追加放在同一把锁里（锁按实际目标文件区分，显式 --out 指向同一文件时也互斥）
+  // 检查文件末尾和追加放在同一把锁里（锁按解析符号链接后的实际目标文件区分，显式 --out 经别名指向同一文件时也互斥）
   const target = path.resolve(out ?? ledgerFile(root));
-  const lockName = 'test-ledger-' + createHash('sha256').update(target.toLowerCase()).digest('hex').slice(0, 16);
-  withLock(root, lockName, () => appendEntries(target, entries), '测试台账的写入锁');
+  withLock(root, ledgerLockName(target), () => appendEntries(target, entries), '测试台账的写入锁');
   return entries;
+}
+
+/**
+ * 台账写锁的名字：按实际目标文件取，符号链接和真实路径是同一把锁。文件还不存在时解析最近的已存在上级目录再接上剩下的部分，
+ * 经目录链接访问同一个文件也得到同样的名字。
+ */
+export function ledgerLockName(file) {
+  const abs = path.resolve(file);
+  const rest = [];
+  let current = abs;
+  let real = null;
+  for (;;) {
+    try { real = fs.realpathSync(current); break; } catch (error) {
+      const parent = path.dirname(current);
+      if (parent === current) { real = abs; rest.length = 0; break; }
+      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+      rest.unshift(path.basename(current));
+      current = parent;
+    }
+  }
+  const target = path.join(real, ...rest);
+  return 'test-ledger-' + createHash('sha256').update(target.toLowerCase()).digest('hex').slice(0, 16);
 }
 
 /** 取两个修订之间的改动文件；git 出错时显式报告原因。 */
@@ -439,7 +488,7 @@ function main([command, ...args]) {
     if (v.source !== undefined && !['local', 'ci'].includes(v.source)) throw new Error('--source 须为 local 或 ci');
     if (v.mode !== undefined && !['full', 'affected'].includes(v.mode)) throw new Error('--mode 须为 full 或 affected');
     if (v.os !== undefined && !['linux', 'windows', 'macos'].includes(v.os)) throw new Error('--os 须为 linux、windows 或 macos');
-    if (v.commit !== undefined && !/^[a-f0-9]{40}$/i.test(v.commit)) throw new Error('--commit 须为 40 位提交号');
+    if (v.commit !== undefined && !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i.test(v.commit)) throw new Error('--commit 须为 40 位（SHA-1）或 64 位（SHA-256）提交号');
     if (v['run-id'] !== undefined && !v['run-id'].trim()) throw new Error('--run-id 不能为空');
     const commit = v.commit ?? headInfo(root).headSha;
     const changed = v['changed-from'] === undefined ? [] : changedBetween(root, v['changed-from'], commit);

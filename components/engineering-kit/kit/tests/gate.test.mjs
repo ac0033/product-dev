@@ -675,3 +675,18 @@ test('R4-5 闸门：测试期间代码变化时不记台账（输出 本次不�
   const [e] = ledgerEntries(ok);
   assert.equal(e.commit, head);
 });
+
+test('F10 闸门写台账：按影响范围运行多个分组且都写同一个 JUnit 路径时，每个分组的用例都进台账', () => {
+  const mk = (file) => ["import fs from 'node:fs';", "fs.mkdirSync('reports', { recursive: true });", `fs.writeFileSync('reports/j.xml', '<testsuites><testsuite name="s" file="${file}"><testcase name="t" time="0.1"/></testsuite></testsuites>');`, ''].join('\n');
+  const root = ledgerRepo({ testGroups: [{ name: 'g1', paths: ['src/**'], command: 'node mk-g1.mjs' }, { name: 'g2', paths: ['test/**'], command: 'node mk-g2.mjs' }] });
+  write(root, 'mk-g1.mjs', mk('test/g1.test.ts'));
+  write(root, 'mk-g2.mjs', mk('test/g2.test.ts'));
+  assert.equal(runGate({ root }).ok, true);
+  write(root, 'src/dedup.ts', `${SRC_HEADER}export function dedup(items: string[]) {\n  return [...new Set(items)].sort().reverse();\n}\n`);
+  write(root, 'test/dedup.test.ts', "import { dedup } from '../src/dedup.ts';\nassert.ok(dedup, 'reversed');\n");
+  const res = runGate({ root, affected: true });
+  assert.equal(res.ok, true, res.messages.join('\n'));
+  const affected = ledgerEntries(root).filter((e) => e.mode === 'affected');
+  assert.deepEqual(affected.map((e) => e.file).sort(), ['test/g1.test.ts', 'test/g2.test.ts'], JSON.stringify(affected));
+  assert.equal(new Set(affected.map((e) => e.runId)).size, 1, '同一次运行共用一个 runId');
+});
