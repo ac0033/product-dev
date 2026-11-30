@@ -150,11 +150,39 @@ test('R3 C-H1：标准 origin 只保护 main，无关远端映射不影响推送
   git(root, ['config', 'remote.origin.fetch', 'refs/heads/*:refs/remotes/origin/*']);
   git(root, ['remote', 'add', 'other', '.']);
   git(root, ['config', '--add', 'remote.other.fetch', '^refs/heads/main']);
+  git(root, ['config', '--add', 'remote.other.fetch', 'refs/tags/*:refs/tags/*']);
+  git(root, ['config', '--add', 'remote.other.fetch', 'refs/heads/topic']);
+  git(root, ['config', '--add', 'remote.other.fetch', 'refs/heads/topic:']);
   git(root, ['update-ref', base, 'main']);
   assert.deepEqual(splitRemoteRef(root, base), { remote: 'origin', branch: 'main' });
   for (const action of [update, deletion]) {
     blocked(verifyPush({ root, stdin: action(root, 'refs/heads/main') }), 'main', /复审流程为 pr/);
     allowed(verifyPush({ root, stdin: action(root, 'refs/heads/origin/main') }));
+  }
+});
+
+test('F4：其他远端的短名 fetch 目标使整批分支推送被拒', () => {
+  const base = 'refs/remotes/origin/main';
+  const root = repo({ reviewFlow: 'pr', base });
+  git(root, ['remote', 'add', 'origin', '.']);
+  git(root, ['update-ref', base, 'main']);
+  git(root, ['remote', 'add', 'other', '.']);
+  const stdin = update(root, 'refs/heads/topic') + deletion(root, 'refs/heads/old');
+  for (const spec of ['+refs/heads/*:remotes/origin/*', '+refs/heads/trunk:remotes/origin/main',
+    'refs/heads/trunk:heads/x', 'refs/heads/trunk:x']) {
+    git(root, ['config', '--replace-all', 'remote.other.fetch', spec]);
+    const check = (error) => {
+      for (const part of [base, 'other', spec, 'fetch 目标不是完整 refs/ 写法，无法确定受保护的远端分支',
+        '请在 modules.gate.base 写成 refs/heads/<分支名>，或把该远端的 fetch refspec 改回标准形式']) {
+        assert.ok(error.message.includes(part), error.message);
+      }
+      return true;
+    };
+    assert.throws(() => verifyPush({ root, stdin }), check);
+    // 即使前面的映射已命中，也须识别并报告后面的短名。
+    git(root, ['config', 'remote.other.fetch', 'refs/heads/trunk:' + base]);
+    git(root, ['config', '--add', 'remote.other.fetch', spec]);
+    assert.throws(() => splitRemoteRef(root, base), check);
   }
 });
 

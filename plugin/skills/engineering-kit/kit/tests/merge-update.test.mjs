@@ -354,6 +354,7 @@ test('R2 C-M1：队列入口和更新前核对仓库，兼容本地远端和旧 
     ['ssh://git@ssh.github.com:443/team/project.git', other, false],
     ['ssh://git@GITHUB.COM/TEAM/Project.git', other, false],
     ['git@github.com:team/PROJECT.git', other, false],
+    ['https://user:SECRET@github.com/team/project.git', 'https://user:SECRET@github.com/another/project/pull/7', false],
     [remote, url, true],
     ['git@github.com:team/project.git', undefined, true],
     [remote, undefined, true],
@@ -361,25 +362,47 @@ test('R2 C-M1：队列入口和更新前核对仓库，兼容本地远端和旧 
     const gh = ciGh(ciView(head, [greenCheck], { url: prUrl }), { merge: () => success });
     const result = gate.mergeWithUpdate({ root, pr: '7', gh, git: localFetch(remoteUrl) });
     assert.equal(result.ok, ok, result.problems.join(' '));
+    assert.doesNotMatch([...result.notes, ...result.problems].join('\n'), /SECRET/);
     assert.equal(gh.calls.some((args) => args[1] === 'merge'), ok);
     const notes = result.notes.filter((line) => line.includes('仓库身份未核验'));
     if (!prUrl || remoteUrl === remote) {
       assert.equal(notes.length, 1, result.notes.join(' '));
-      assert.ok(notes[0].includes('PR 地址 ' + (prUrl ?? '缺失')));
-      assert.ok(notes[0].includes('抓取远端 ' + remoteUrl));
+      assert.ok(notes[0].includes('PR 地址 ' + (prUrl ? 'github.com/team/project' : '缺失')));
+      assert.ok(notes[0].includes('抓取远端 ' + (remoteUrl === remote ? '地址格式未识别，未回显' : 'github.com/team/project')));
+      assert.ok(!notes[0].includes(remote));
       const reason = notes[0].split('（')[0];
       if (!prUrl) assert.match(reason, /PR 地址/);
       if (remoteUrl === remote) assert.match(reason, /抓取远端/);
     } else assert.deepEqual(notes, []);
-    if (!ok) assert.match(result.problems.join(' '), /PR 属于 another\/project，抓取的远端指向 team\/project，不经队列合并/i);
+    if (!ok) assert.ok(result.problems.join(' ').includes('PR 属于 github.com/another/project，抓取的远端指向 github.com/team/project，不经队列合并'));
   }
   git(remote, ['update-ref', 'refs/heads/main', bases[1]]);
   let reads = 0;
   const gh = ciGh(() => ciView(head, [greenCheck], { url: reads++ ? other : url }));
   const result = gate.mergeWithUpdate({ root, pr: '7', gh, git: localFetch('https://github.com/team/project.git') });
   assert.equal(result.ok, false);
-  assert.match(result.problems.join(' '), /PR 属于 another\/project/i);
+  assert.ok(result.problems.join(' ').includes('PR 属于 github.com/another/project'));
   assert.ok(gh.calls.every((args) => args[1] === 'view'));
+});
+
+test('F4：队列成功和抓取失败时均不回显地址中的凭据', async () => {
+  const { root, head } = await remoteRepo(0);
+  const helper = 'ext::https://user:SECRET@example.com/x.git';
+  const https = 'https://user:SECRET@example.com/x.git';
+  for (const [remoteUrl, url] of [[helper, https], [https, helper]]) {
+    for (const failFetch of [false, true]) {
+      const gh = ciGh(ciView(head, [greenCheck], { url }), { merge: () => success });
+      const result = gate.mergeWithUpdate({ root, pr: '7', gh, git(cwd, args) {
+        if (args.join(' ') === 'remote get-url origin') return { ok: true, out: remoteUrl };
+        if (failFetch && args[0] === 'fetch') return { ok: false, err: '无法抓取 ' + remoteUrl };
+        return runGit(cwd, args);
+      } });
+      assert.equal(result.ok, !failFetch);
+      assert.doesNotMatch([...result.notes, ...result.problems].join('\n'), /SECRET/);
+      assert.ok(result.notes.includes('仓库身份未核验：无法解析PR 地址与抓取远端（PR 地址 地址格式未识别，未回显，抓取远端 地址格式未识别，未回显）'));
+      if (failFetch) assert.match(result.problems.join(' '), /git fetch 失败/);
+    }
+  }
 });
 
 test('R2 C-M1：等 CI 后同一提交改投其他分支，锁内拒绝且不发合并请求', async () => {

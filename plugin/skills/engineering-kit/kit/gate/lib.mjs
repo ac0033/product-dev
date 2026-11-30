@@ -3,7 +3,7 @@
 // 测试与复审记录是不是针对这份内容、这个基准提交做的（绑定）。范围只有一个口径（gateScope）：
 // 配置、豁免表和套件脚本永远在范围内。判定依据不由被审分支决定，在 loadConfig 一处得出：基准分支设置（base）取默认主干上的配置，
 // 判定策略字段（含复审轮次、收口方式和风险登记路径，见 POLICY_KEYS）取基准提交上的配置。
-// 基准跟踪引用只认唯一远端的标准配置。等 CI 时绑定最终提交，用单调时钟计时，查询超过剩余预算就终止。
+// 基准跟踪引用只认唯一远端的标准配置，各远端非空的 fetch 目标都须写全 refs/。等 CI 时绑定最终提交，用单调时钟计时，查询超过剩余预算就终止。
 // 复审记录沿第一父链逐步验证，仅干净合入主干需要 git 计算合并树。
 // 锁、记录与计算合并树产生的对象都写在 git 目录里，
 // 不污染工作区。测试与推送前复审记录放在各工作树自己的 git 目录（互不覆盖）；全局锁与 PR 审查记录（pr 流程）
@@ -267,11 +267,13 @@ export function resolveBase(root, base) {
   throw new Error('无法自动识别基准分支（试过 origin/HEAD、origin/main、origin/master、main、master），请在 engineering.config.json 的 modules.gate.base 写明');
 }
 
-/** 只核对 fetch refspec 的目标。Git 的目标至多含一个星号，负 refspec 没有目标。 */
-function writesTrackingRef(spec, fullRef) {
+/** 核对 fetch 目标是否写入跟踪引用。没有目标时忽略，目标是短名时无法排除别名，须报错。 */
+function writesTrackingRef(spec, fullRef, remote, invalid) {
   const colon = spec.indexOf(':');
   if (colon < 0 || spec.startsWith('^')) return false;
   const target = spec.slice(colon + 1);
+  if (!target) return false;
+  if (!target.startsWith('refs/')) throw invalid(`远端 ${remote} 的 refspec ${spec}：fetch 目标不是完整 refs/ 写法，无法确定受保护的远端分支`);
   const star = target.indexOf('*');
   if (star < 0) return target === fullRef;
   return fullRef.length >= target.length - 1 &&
@@ -286,7 +288,7 @@ export function splitRemoteRef(root, fullRef) {
   if (!listed.ok) throw invalid('无法列出基准分支的远端：' + listed.err.trim());
 
   const candidates = [];
-  const otherWriters = [];
+  const otherWriters = new Set();
   for (const remote of listed.out.trim().split(/\r?\n/).filter(Boolean)) {
     const config = spawnSync('git', ['config', '--null', '--get-all', `remote.${remote}.fetch`], { cwd: root, encoding: 'utf8' });
     // --get-all 在没有这个配置键时退出 1；其他读取失败都不能当作没有映射。
@@ -298,13 +300,15 @@ export function splitRemoteRef(root, fullRef) {
     const standard = `refs/heads/*:${prefix}*`;
     if (fullRef.startsWith(prefix) && specs.length === 1 && (specs[0] === standard || specs[0] === '+' + standard)) {
       candidates.push({ remote, branch: fullRef.slice(prefix.length) });
-    } else if (specs.some((spec) => writesTrackingRef(spec, fullRef))) {
-      otherWriters.push(remote);
+      continue;
+    }
+    for (const spec of specs) {
+      if (writesTrackingRef(spec, fullRef, remote, invalid)) otherWriters.add(remote);
     }
   }
   if (!candidates.length) throw invalid('没有匹配的远端使用唯一一条标准配置');
   if (candidates.length > 1) throw invalid('多个远端的标准配置写入同一引用：' + candidates.map((item) => item.remote).join('、'));
-  if (otherWriters.length) throw invalid('有别的映射写入同一引用：' + otherWriters.join('、'));
+  if (otherWriters.size) throw invalid('有别的映射写入同一引用：' + [...otherWriters].join('、'));
   const [candidate] = candidates;
   if (!candidate.branch || candidate.branch === 'HEAD') throw invalid('分支名为空或为 HEAD，无法确定基准分支');
   return candidate;
