@@ -3,6 +3,7 @@
   "profile": 2,
   "modules": {
     "gate": {
+      "_说明": "protectBase 控制是否禁止直接更新或删除基准分支；不写时取决于 reviewFlow，pr 默认禁止，pre-push 默认允许，也可以显式设为 true 或 false。",
       "base": "auto",
       "testCommand": "npm test",
       "testEnv": {},

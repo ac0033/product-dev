@@ -10,15 +10,17 @@
 //   判定策略（reviewIgnore、reviewFlow 等）取基准提交上的配置，工作区写的值与生效值不同时给提示行。只改文档的推送直接放行。
 // 范围内有未提交改动、基准分支解析不了时拒绝。失败时列出阻塞原因，退出码 1。
 // git pre-push 钩子带 --pre-push 调用：另从 stdin 读取实际要推送的引用，分支推送的提交必须是当前 HEAD
-//   （闸门核对的就是它）或已在基准分支里；标签推送不查引用，但工作区核对照常；只删除远端引用的推送直接放行。
+//   （闸门核对的就是它）或已在基准分支里。受保护的基准分支禁止更新和删除，其他纯删除推送无需工作区核对。
 // 用法：node scripts/engineering/gate/verify.mjs
 //       node scripts/engineering/gate/verify.mjs --pre-push <远端名> <远端地址>   （由 pre-push 钩子调用，stdin 为推送的引用）
 import fs from 'node:fs';
+import { baseProtected } from './config.mjs';
 import { checkAssertions } from './check-assertions.mjs';
 import { checkComments } from './check-comments.mjs';
 import { checkTestFirst } from './check-test-first.mjs';
 import {
   EMPTY_TREE,
+  assertPolicy,
   gateScope,
   git,
   isIgnoredDoc,
@@ -136,18 +138,41 @@ export function onlyDeletes(updates) {
   return updates.length > 0 && updates.every((u) => ZERO_SHA.test(u.localSha));
 }
 
+/** 把本地或远端跟踪分支换算成推送目标。空树和非分支基准没有对应目标；解析出错时拒绝放行。 */
+function basePushRef(root, base) {
+  if (base === EMPTY_TREE) return null;
+  const ref = /^(?:refs\/remotes\/)?([^/]+)\/HEAD$/.exec(base);
+  const result = ref
+    ? git(root, ['symbolic-ref', `refs/remotes/${ref[1]}/HEAD`])
+    : git(root, ['rev-parse', '--symbolic-full-name', '--verify', base]);
+  if (!result.ok || result.err.trim()) throw new Error(`无法确定基准分支 ${base} 的推送目标：${result.err.trim()}`);
+  const full = result.out.trim();
+  if (full.startsWith('refs/heads/')) return full;
+  if (full.startsWith('refs/remotes/')) return full.replace(/^refs\/remotes\/[^/]+\//, 'refs/heads/');
+  return null;
+}
+
 /**
  * 推送引用核对：闸门核对的是当前检出的 HEAD，所以分支推送（远端 ref 为 refs/heads/*、且不是删除）
- * 推上去的提交必须等于当前 HEAD，或者已经包含在基准分支里（已合并的提交）。标签推送与删除不在这里拦。
+ * 推上去的提交必须等于当前 HEAD，或者已经包含在基准分支里。基准分支启用保护时，任何针对它的更新或删除都拦截。
  * 返回问题列表（空数组表示通过）；需要基准分支时解析不了会抛错（失败不放行）。
  */
 export function pushRefProblems(root, config, updates) {
+  const branches = updates.filter((u) => u.remoteRef.startsWith('refs/heads/'));
+  if (!branches.length) return [];
+  assertPolicy(config);
   const head = git(root, ['rev-parse', '--verify', '--quiet', 'HEAD']);
   const headSha = head.ok ? head.out.trim() : null;
-  let baseTip; // 只在需要时解析
+  const protectedRef = baseProtected(config) ? basePushRef(root, resolveBase(root, config.base)) : null;
+  let baseTip; // 只在需要核对祖先关系时解析
   const problems = [];
-  for (const u of updates) {
-    if (ZERO_SHA.test(u.localSha) || !u.remoteRef.startsWith('refs/heads/')) continue;
+  for (const u of branches) {
+    if (u.remoteRef === protectedRef) {
+      const cause = config.protectBase === true ? 'protectBase 已开启' : '复审流程为 pr';
+      problems.push(`不允许直接推送基准分支 ${protectedRef.slice('refs/heads/'.length)}（${cause}）：走功能分支 → PR → merge.mjs 合并入口；确要例外，先经 PR 在主干上把 modules.gate.protectBase 改为 false`);
+      continue;
+    }
+    if (ZERO_SHA.test(u.localSha)) continue;
     if (u.localSha === headSha) continue;
     if (baseTip === undefined) {
       const b = resolveBase(root, config.base);
@@ -163,14 +188,16 @@ export function pushRefProblems(root, config, updates) {
 }
 
 /**
- * pre-push 钩子的核对：只删除远端引用时直接放行；否则先核对推送的引用，再做工作区核对（verify）。
+ * pre-push 钩子先核对引用保护。纯删除不上传提交，其余推送继续做工作区核对（verify）。
  * stdin 是 git 传给钩子的推送引用文本。返回 { ok, problems, note }。
  */
 export function verifyPush({ root, stdin }) {
   const updates = parsePushUpdates(stdin);
-  if (onlyDeletes(updates)) return { ok: true, problems: [], note: '只删除远端引用，不上传提交，无需核对' };
   const config = loadConfig(root);
   const refProblems = pushRefProblems(root, config, updates);
+  if (onlyDeletes(updates)) {
+    return { ok: !refProblems.length, problems: refProblems, note: '只删除远端引用，不上传提交，无需核对工作区' };
+  }
   const res = verify({ root, config });
   const problems = [...refProblems, ...res.problems];
   return { ok: problems.length === 0, problems, note: res.note };
