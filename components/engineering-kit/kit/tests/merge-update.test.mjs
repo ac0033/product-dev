@@ -1,0 +1,298 @@
+// B2/B6：只有临时的本地 bare 远端，没有 GitHub 网络调用。
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import * as gate from '../gate/merge.mjs';
+import { withLock } from '../gate/lib.mjs';
+import { recordReview } from '../gate/review.mjs';
+import { ciCli, ciClock, ciGh, ciPrRepo, ciReviewOptions, ciView, commitAll, git,
+  greenCheck, heldLocks, pendingCheck, tmpDir, write } from './helpers.mjs';
+
+const success = { status: 0, stdout: '', stderr: '' };
+const revision = (root, ref) => git(root, ['rev-parse', ref]).trim();
+const merged = (cli) => cli.calls.filter((c) => c.args[1] === 'merge');
+
+async function reviews(root, head) {
+  for (const kind of ['code', 'consistency']) {
+    const r = await recordReview(ciReviewOptions(root, head, kind));
+    assert.equal(r.ok, true, r.message);
+  }
+}
+
+test('B6：解析接受更新与显式分钟数，拒绝未知旗标', () => {
+  for (const [flags, update, waitMinutes] of [[[], false, null], [['--update'], true, 90],
+    [['--wait-ci'], false, 90], [['--wait-ci=0.5', '--update'], true, 0.5]]) {
+    assert.deepEqual(gate.parseMergeArgs(['7', ...flags]), { pr: '7', method: 'squash', waitMinutes, update });
+  }
+  assert.equal(gate.parseMergeArgs(['7', '--method', 'rebase']).method, 'rebase');
+  for (const invalid of [[], ['--update'], ['7', '--unknown'], ['7', '--wait-ci=-1'], ['7', '--wait-ci=abc']]) {
+    assert.throws(() => gate.parseMergeArgs(invalid));
+  }
+});
+
+test('B6：无 update 时成功合并且从未取得队列锁或更新分支', async () => {
+  const { root, head } = ciPrRepo();
+  await reviews(root, head);
+  const cli = ciCli(root, 'merge', ['7'], [ciView(head)]);
+  assert.equal(cli.status, 0, cli.message);
+  assert.equal(merged(cli).length, 1);
+  assert.ok(merged(cli)[0].args.includes(head));
+  assert.ok(cli.calls.every((c) => !c.locks.includes('merge-queue') && c.args[1] !== 'update-branch'));
+});
+
+test('B2：合并只带 wait-ci 时锁外等绿、进 PR 锁复查后合并', async () => {
+  const { root, head } = ciPrRepo();
+  await reviews(root, head);
+  const cli = ciCli(root, 'merge', ['7', '--wait-ci'], [ciView(head, [pendingCheck]), ciView(head)]);
+  assert.equal(cli.status, 0, cli.message);
+  assert.ok(cli.calls.filter((c) => c.args[1] === 'view' && !c.locks.length).length >= 2);
+  assert.ok(cli.calls.some((c) => c.args[1] === 'view' && c.locks.includes('pr-7')));
+  assert.ok(cli.calls.every((c) => !c.locks.includes('merge-queue')));
+  assert.equal(merged(cli).length, 1);
+});
+
+test('B2：锁外绿灯后锁内转红仍拒绝合并', async () => {
+  const { root, head } = ciPrRepo();
+  await reviews(root, head);
+  const cli = ciCli(root, 'merge', ['7', '--wait-ci=2'], [ciView(head)],
+    { lockedView: ciView(head, [{ ...greenCheck, conclusion: 'FAILURE' }]) });
+  assert.equal(cli.status, 1, cli.message);
+  assert.match(cli.message, /unit/);
+  assert.ok(cli.calls.some((c) => c.args[1] === 'view' && !c.locks.length), '先在锁外读到绿灯');
+  assert.ok(cli.calls.some((c) => c.args[1] === 'view' && c.locks.includes('pr-7')), '锁内复查读到红灯');
+  assert.equal(merged(cli).length, 0);
+});
+
+test('B2：合并不带 wait-ci 时遇进行中立即拒绝', () => {
+  const { root, head } = ciPrRepo();
+  const cli = ciCli(root, 'merge', ['7'], [ciView(head, [pendingCheck]), ciView(head)]);
+  assert.equal(cli.status, 1, cli.message);
+  assert.match(cli.message, /unit/);
+  assert.equal(cli.calls.filter((c) => c.args[1] === 'view').length, 1);
+  assert.equal(merged(cli).length, 0);
+});
+
+test('B7：合并草稿提示 gh pr ready，省略空 CI 的重复报错', () => {
+  const { root, head } = ciPrRepo();
+  const cli = ciCli(root, 'merge', ['7'], [ciView(head, [], { isDraft: true })]);
+  assert.equal(cli.status, 1);
+  assert.match(cli.message, /草稿.*gh pr ready 7/);
+  assert.doesNotMatch(cli.message, /没有任何 CI 检查/);
+  assert.equal(merged(cli).length, 0);
+});
+
+/** 预先建好主干和 PR 可能前进的真实提交，单独移动 bare 仓库引用模拟服务器。 */
+async function remoteRepo(rounds, conflict) {
+  const { root, head } = ciPrRepo({ base: 'origin/main' });
+  const remote = tmpDir('ekit-bare-');
+  git(remote, ['init', '--bare', '-q', '-b', 'main']);
+  git(root, ['remote', 'add', 'origin', remote]);
+  git(root, ['push', 'origin', 'main', 'feat:refs/pull/7/head']);
+  await reviews(root, head);
+  const bases = [revision(root, 'main')];
+  const heads = [head];
+  git(root, ['branch', 'future-base', 'main']);
+  git(root, ['branch', 'future-pr', 'feat']);
+  for (let n = 1; n <= rounds; n++) {
+    git(root, ['switch', 'future-base']);
+    write(root, conflict ? 'src/dedup.ts' : 'upstream-' + n, '主干版本 ' + n);
+    commitAll(root, '主干前进 ' + n);
+    bases.push(revision(root, 'HEAD'));
+    git(root, ['switch', 'future-pr']);
+    if (conflict) {
+      write(root, 'src/dedup.ts', '与主干冲突的 PR 版本');
+      commitAll(root, '更新后仍有冲突');
+    } else {
+      git(root, ['merge', '--no-ff', '--no-edit', 'future-base']);
+    }
+    heads.push(revision(root, 'HEAD'));
+  }
+  git(root, ['switch', 'feat']);
+  git(root, ['push', 'origin', 'future-pr:refs/fixtures/future-pr', 'future-base:refs/fixtures/future-base']);
+  return { root, head, remote, bases, heads };
+}
+
+test('B6：真实 CLI 只带 update 也会在队列锁内等 CI 再合并', async () => {
+  const { root, head } = await remoteRepo(0);
+  const cli = ciCli(root, 'merge', ['7', '--update'], [ciView(head, [pendingCheck]), ciView(head)]);
+  assert.equal(cli.status, 0, cli.message);
+  assert.ok(cli.calls.filter((c) => c.args[1] === 'view' && c.locks.includes('merge-queue') && !c.locks.includes('pr-7')).length >= 2);
+  const calls = merged(cli);
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].args.includes(head));
+  assert.deepEqual(calls[0].locks.sort(), ['merge-queue', 'pr-7']);
+  assert.deepEqual(heldLocks(root), []);
+});
+
+async function exercise({ rounds = 1, startsBehind = true, advanceDuringCi = false, updateError = false, unchanged = false, conflict = false, ciFailure } = {}) {
+  assert.equal(typeof gate.mergeWithUpdate, 'function', '规格 1.7 应导出 mergeWithUpdate');
+  const { root, remote, bases, heads } = await remoteRepo(rounds, conflict);
+  let baseNumber = startsBehind ? 1 : 0;
+  let headNumber = 0;
+  const moveBase = () => git(remote, ['update-ref', 'refs/heads/main', bases[baseNumber]]);
+  moveBase();
+  const finishedCi = new Set();
+  const pendingHeads = [];
+  const locksDuringSleep = [];
+  const updates = [];
+  const merges = [];
+  const clock = ciClock();
+  const gh = ciGh(() => {
+    const locks = heldLocks(root);
+    let checks = [greenCheck];
+    if (!locks.includes('pr-7') && !finishedCi.has(headNumber) && headNumber === baseNumber) {
+      if (pendingHeads.at(-1)?.head !== heads[headNumber]) pendingHeads.push({ head: heads[headNumber], locks });
+      checks = [pendingCheck];
+    }
+    let reportedHead = heads[headNumber];
+    if (finishedCi.has(headNumber)) {
+      if (ciFailure === 'failed') checks = [{ ...greenCheck, conclusion: 'FAILURE' }];
+      if (ciFailure === 'timeout') checks = [pendingCheck];
+      if (ciFailure === 'head-changed') reportedHead = 'd'.repeat(40);
+    }
+    return ciView(reportedHead, checks, { mergeable: conflict && headNumber ? 'CONFLICTING' : 'MERGEABLE',
+      mergeStateStatus: conflict && headNumber ? 'DIRTY' : 'CLEAN' });
+  }, {
+    'update-branch': (args) => {
+      updates.push({ args, locks: heldLocks(root) });
+      if (updateError) return { status: 1, stdout: '', stderr: 'fixture: merge conflict' };
+      if (unchanged) return success;
+      assert.ok(baseNumber > headNumber, '远端本来就包含当前主干');
+      headNumber = baseNumber;
+      git(remote, ['update-ref', 'refs/pull/7/head', heads[headNumber]]);
+      return success;
+    },
+    merge: (args) => { merges.push({ args, locks: heldLocks(root) }); return success; },
+  });
+  let result;
+  const trace = path.join(tmpDir('ekit-fetch-trace-'), 'git.jsonl');
+  const oldTrace = process.env.GIT_TRACE2_EVENT;
+  try {
+    process.env.GIT_TRACE2_EVENT = trace;
+    result = await gate.mergeWithUpdate({ root, pr: '7', method: 'squash', minutes: 2, gh, now: clock.now,
+      sleep(ms) {
+        clock.sleep(ms);
+        locksDuringSleep.push(heldLocks(root));
+        if (pendingHeads.at(-1)?.head !== heads[headNumber] || finishedCi.has(headNumber)) return;
+        finishedCi.add(headNumber);
+        if (advanceDuringCi && baseNumber === headNumber && baseNumber < rounds) {
+          baseNumber++;
+          moveBase();
+        }
+      } });
+  } finally {
+    if (oldTrace === undefined) delete process.env.GIT_TRACE2_EVENT;
+    else process.env.GIT_TRACE2_EVENT = oldTrace;
+  }
+  assert.deepEqual(heldLocks(root), [], '合并入口结束后释放锁');
+  const fetches = fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').trim().split('\n')
+    .map((line) => JSON.parse(line)).filter((e) => e.event === 'start' && e.argv.includes('fetch')).map((e) => e.argv) : [];
+  return { updates, merges, pendingHeads, heads, result, clock, fetches, locksDuringSleep };
+}
+
+test('B6：落后时更新、等待并沿用旧记录，合并命令绑定新提交', async () => {
+  const r = await exercise();
+  assert.equal(r.result.ok, true, r.result.problems.join('\n'));
+  assert.equal(r.result.head, r.heads[1]);
+  const notes = r.result.notes.join('\n');
+  assert.match(notes, /更新/);
+  assert.match(notes, /沿用/);
+  assert.ok(notes.includes(r.heads[1].slice(0, 12)), notes);
+  assert.equal(r.updates.length, 1, JSON.stringify(r.result));
+  assert.ok(r.updates[0].args.includes('7') && !r.updates[0].args.includes('--rebase'));
+  assert.deepEqual(r.updates[0].locks, ['merge-queue']);
+  assert.deepEqual(r.pendingHeads, [{ head: r.heads[1], locks: ['merge-queue'] }]);
+  assert.ok(r.locksDuringSleep.length > 0, '实际经过 CI 等待');
+  for (const locks of r.locksDuringSleep) assert.deepEqual(locks, ['merge-queue']);
+  assert.equal(r.merges.length, 1, JSON.stringify(r.result));
+  assert.ok(r.fetches.length >= 3, '初始抓取、更新后抓取、CI 后再抓取');
+  assert.ok(r.fetches.some((args) => args.includes('origin') && args.some((a) => a.includes('refs/pull/7/head'))));
+  assert.deepEqual(r.merges[0].locks, ['merge-queue', 'pr-7']);
+  const args = r.merges[0].args;
+  assert.equal(args[args.indexOf('--match-head-commit') + 1], r.heads[1]);
+});
+
+test('B6：已包含主干时直接等 CI 并在记录中说明无需更新', async () => {
+  const r = await exercise({ rounds: 0, startsBehind: false });
+  assert.equal(r.result.ok, true, r.result.problems.join('\n'));
+  assert.equal(r.updates.length, 0);
+  assert.equal(r.merges.length, 1);
+  assert.match(r.result.notes.join('\n'), /无需更新|未更新|不用更新|不需更新|已.*最新|未落后|已包含/);
+});
+
+test('B6：CI 期间主干前进一次后重新更新再合并', async () => {
+  const r = await exercise({ startsBehind: false, advanceDuringCi: true });
+  assert.equal(r.updates.length, 1, JSON.stringify(r.result));
+  assert.equal(r.merges.length, 1);
+  assert.ok(r.merges[0].args.includes(r.heads[1]));
+  assert.deepEqual(r.pendingHeads.map((p) => p.head), r.heads);
+});
+
+test('B6：第三轮 CI 后仍落后时停止，不能进行第四轮', async () => {
+  const r = await exercise({ rounds: 3, startsBehind: false, advanceDuringCi: true });
+  assert.equal(r.result.ok, false);
+  assert.deepEqual(r.pendingHeads.map((p) => p.head), r.heads.slice(0, 3), JSON.stringify(r.result));
+  assert.equal(r.updates.length, 2);
+  assert.equal(r.merges.length, 0);
+  assert.match(r.result.problems.join('\n'), /落后|主干.*前进|跟不上/);
+});
+
+for (const [label, options] of [['update-branch 失败', { updateError: true }], ['更新后仍冲突', { conflict: true }]]) {
+  test('B6：' + label + '时不合并并释放锁', async () => {
+    const r = await exercise(options);
+    assert.equal(r.result.ok, false);
+    assert.equal(r.updates.length, 1, JSON.stringify(r.result));
+    assert.equal(r.merges.length, 0);
+    assert.match(r.result.problems.join('\n'), /冲突|conflict|update-branch/i);
+  });
+}
+
+test('B6：更新请求成功但 PR 头六十秒未变时停止', async () => {
+  const r = await exercise({ unchanged: true });
+  assert.equal(r.result.ok, false);
+  assert.equal(r.updates.length, 1);
+  assert.equal(r.merges.length, 0);
+  assert.equal(r.clock.now(), 60000);
+  assert.match(r.result.problems.join('\n'), /提交|分支|超时/);
+});
+
+for (const [failure, label] of [['failed', '失败'], ['timeout', '超时'], ['head-changed', '最终提交变化']]) {
+  test('B6：更新流程中的 CI ' + label + '返回失败并释放队列锁', async () => {
+    const r = await exercise({ rounds: 0, startsBehind: false, ciFailure: failure });
+    assert.equal(r.result.ok, false);
+    assert.equal(r.merges.length, 0);
+    const message = r.result.problems.join('\n');
+    if (failure === 'head-changed') {
+      for (const sha of [r.heads[0], 'd'.repeat(40)]) assert.ok(message.includes(sha.slice(0, 12)), message);
+    } else {
+      assert.match(message, /unit/);
+    }
+  });
+}
+
+test('B6：fetch 本地不存在的远端失败，退出 1 并释放锁', async () => {
+  const { root, head } = ciPrRepo();
+  git(root, ['remote', 'add', 'origin', path.join(tmpDir(), 'absent.git')]);
+  const cli = ciCli(root, 'merge', ['7', '--update'], [ciView(head)]);
+  assert.equal(cli.status, 1, cli.message);
+  assert.match(cli.message, /fetch|抓取/);
+  assert.equal(merged(cli).length, 0);
+  assert.deepEqual(heldLocks(root), []);
+  const result = await gate.mergeWithUpdate({ root, pr: '7', method: 'squash', minutes: 1, gh: ciGh(ciView(head)), ...ciClock() });
+  assert.equal(result.ok, false);
+  assert.match(result.problems.join('\n'), /fetch|抓取/);
+  assert.deepEqual(heldLocks(root), []);
+});
+
+test('B6：另一 PR 持有队列锁时排队到短上限，退出 1 且不动持有者的锁', () => {
+  const { root, head } = ciPrRepo();
+  withLock(root, 'merge-queue', () => {
+    const cli = ciCli(root, 'merge', ['7', '--update', '--wait-ci=0.003'], [ciView(head)]);
+    assert.equal(cli.status, 1);
+    assert.match(cli.message, /合并队列锁|merge-queue/);
+    assert.equal(merged(cli).length, 0);
+    assert.deepEqual(heldLocks(root), ['merge-queue']);
+  }, 'PR 合并队列锁');
+  assert.deepEqual(heldLocks(root), []);
+});
