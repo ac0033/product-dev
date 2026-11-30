@@ -350,15 +350,27 @@ test('R2 C-M1：队列入口和更新前核对仓库，兼容本地远端和旧 
     ? { ok: true, out: remoteUrl } : runGit(cwd, args);
   for (const [remoteUrl, prUrl, ok] of [
     ['https://github.com/team/project.git', url, true],
+    ['ssh://git@ssh.github.com:443/team/project.git', url, true],
+    ['ssh://git@ssh.github.com:443/team/project.git', other, false],
     ['ssh://git@GITHUB.COM/TEAM/Project.git', other, false],
     ['git@github.com:team/PROJECT.git', other, false],
     [remote, url, true],
     ['git@github.com:team/project.git', undefined, true],
+    [remote, undefined, true],
   ]) {
     const gh = ciGh(ciView(head, [greenCheck], { url: prUrl }), { merge: () => success });
     const result = gate.mergeWithUpdate({ root, pr: '7', gh, git: localFetch(remoteUrl) });
     assert.equal(result.ok, ok, result.problems.join(' '));
     assert.equal(gh.calls.some((args) => args[1] === 'merge'), ok);
+    const notes = result.notes.filter((line) => line.includes('仓库身份未核验'));
+    if (!prUrl || remoteUrl === remote) {
+      assert.equal(notes.length, 1, result.notes.join(' '));
+      assert.ok(notes[0].includes('PR 地址 ' + (prUrl ?? '缺失')));
+      assert.ok(notes[0].includes('抓取远端 ' + remoteUrl));
+      const reason = notes[0].split('（')[0];
+      if (!prUrl) assert.match(reason, /PR 地址/);
+      if (remoteUrl === remote) assert.match(reason, /抓取远端/);
+    } else assert.deepEqual(notes, []);
     if (!ok) assert.match(result.problems.join(' '), /PR 属于 another\/project，抓取的远端指向 team\/project，不经队列合并/i);
   }
   git(remote, ['update-ref', 'refs/heads/main', bases[1]]);
@@ -379,6 +391,33 @@ test('R2 C-M1：等 CI 后同一提交改投其他分支，锁内拒绝且不发
   assert.equal(result.ok, false);
   assert.match(result.problems.join(' '), /目标分支已变为 release，与队列核对的 main 不一致/);
   assert.ok(gh.calls.every((args) => args[1] !== 'merge'));
+});
+
+test('R3 C-H1：队列遇非标准基准映射时停止并释放锁', async () => {
+  const { root, head } = await remoteRepo(0);
+  git(root, ['config', '--add', 'remote.origin.fetch', '^refs/heads/main']);
+  const gh = ciGh(ciView(head));
+  const result = gate.mergeWithUpdate({ root, pr: '7', gh });
+  assert.equal(result.ok, false);
+  assert.match(result.problems.join(' '), /refs\/remotes\/origin\/main.*标准配置/);
+  assert.deepEqual(gh.calls, []);
+  assert.equal(withLock(root, 'merge-queue', () => true), true);
+});
+
+test('R3 K-M1：队列按剩余预算终止阻塞的查询子进程，随后可再次取锁', async () => {
+  const { root, head } = await remoteRepo(0);
+  const cli = ciCli(root, 'merge', ['7', '--update', '--wait-ci=0.008'], [ciView(head)],
+    { env: { EK_TEST_BLOCK_CI: '1' } });
+  const blocked = cli.calls.find((call) => call.error === 'ETIMEDOUT');
+  assert.ok(blocked, cli.message);
+  assert.deepEqual(blocked.locks, ['merge-queue']);
+  assert.ok(blocked.timeout > 0 && blocked.timeout <= 480, JSON.stringify(blocked));
+  assert.equal(blocked.killSignal, 'SIGKILL');
+  assert.ok(blocked.elapsed < 4000, '阻塞进程未在超时后及时退出：' + blocked.elapsed + ' 毫秒');
+  assert.equal(cli.status, 1);
+  assert.match(cli.message, /等待 CI 超时.*CI 查询在剩余预算内没有返回/);
+  assert.equal(merged(cli).length, 0);
+  assert.equal(withLock(root, 'merge-queue', () => true), true);
 });
 
 test('R2 C-M2：队列首个 CI 查询超时后释放锁，可再次取得', async () => {

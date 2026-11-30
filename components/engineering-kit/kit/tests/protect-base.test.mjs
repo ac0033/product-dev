@@ -143,52 +143,45 @@ test('K-M4：工作区配置损坏时仍放行纯标签删除', () => {
   assert.throws(() => verifyPush({ root, stdin: deletion(root, 'refs/tags/main') + deletion(root, 'refs/heads/main') }), /JSON/);
 });
 
-for (const [remote, target] of [['origin', 'origin'], ['team', 'team/origin']]) {
-  test(`R2 C-H1：按 ${remote} 的 fetch 映射保护 main 的更新和删除`, () => {
-    const base = 'refs/remotes/' + target + '/main';
-    const root = repo({ reviewFlow: 'pr', base });
-    git(root, ['remote', 'add', remote, '.']);
-    if (remote === 'team') git(root, ['config', 'remote.team.fetch', '+refs/heads/*:refs/remotes/team/origin/*']);
-    git(root, ['update-ref', base, 'main']);
-    assert.deepEqual(splitRemoteRef(root, base), { remote, branch: 'main' });
-    for (const action of [update, deletion]) {
-      blocked(verifyPush({ root, stdin: action(root, 'refs/heads/main') }), 'main', /复审流程为 pr/);
-      allowed(verifyPush({ root, stdin: action(root, 'refs/heads/origin/main') }));
-    }
-  });
-}
-
-test('R2 C-H1：代入通配部分后判定源引用是否属于分支', () => {
-  const root = tmpRepo();
-  git(root, ['remote', 'add', 'team', '.']);
-  git(root, ['config', 'remote.team.fetch', '+refs/*/stable:refs/remotes/team/*-stable']);
-  assert.deepEqual(splitRemoteRef(root, 'refs/remotes/team/heads/release-stable'), { remote: 'team', branch: 'release/stable' });
-  assert.throws(() => splitRemoteRef(root, 'refs/remotes/team/tags/release-stable'), /无法唯一确定/);
+test('R3 C-H1：标准 origin 只保护 main，无关远端映射不影响推送', () => {
+  const base = 'refs/remotes/origin/main';
+  const root = repo({ reviewFlow: 'pr', base });
+  git(root, ['remote', 'add', 'origin', '.']);
+  git(root, ['config', 'remote.origin.fetch', 'refs/heads/*:refs/remotes/origin/*']);
+  git(root, ['remote', 'add', 'other', '.']);
+  git(root, ['config', '--add', 'remote.other.fetch', '^refs/heads/main']);
+  git(root, ['update-ref', base, 'main']);
+  assert.deepEqual(splitRemoteRef(root, base), { remote: 'origin', branch: 'main' });
+  for (const action of [update, deletion]) {
+    blocked(verifyPush({ root, stdin: action(root, 'refs/heads/main') }), 'main', /复审流程为 pr/);
+    allowed(verifyPush({ root, stdin: action(root, 'refs/heads/origin/main') }));
+  }
 });
 
-for (const kind of ['两个远端', '同一远端两条映射', '没有分支映射']) {
-  test('R2 C-H1：' + kind + '时说明命中情况并拒绝整批推送', () => {
-    const base = 'refs/remotes/team/main';
+for (const [kind, remote, fetch, add] of [
+  ['自定义目标前缀', 'team', '+refs/heads/*:refs/remotes/team/origin/*', false],
+  ['自定义源和目标通配', 'team', '+refs/*/stable:refs/remotes/team/*-stable', false],
+  ['没有分支映射', 'team', 'refs/tags/*:refs/remotes/team/*', false],
+  ['同一远端两条映射', 'team', 'refs/heads/trunk:refs/remotes/team/main', true],
+  ['同一远端含负映射', 'team', '^refs/heads/main', true],
+  ['其他远端完整源', 'other', 'refs/heads/trunk:refs/remotes/team/main', false],
+  ['其他远端简写源', 'other', '+main:refs/remotes/team/main', false],
+  ['其他远端通配目标', 'other', '+refs/tags/*:refs/remotes/team/m*n', false],
+  ['两个标准远端前缀重叠', 'team/origin', '+refs/heads/*:refs/remotes/team/origin/*', false],
+]) {
+  test('R3 C-H1：' + kind + '时拒绝整批分支推送', () => {
+    let base = 'refs/remotes/team/main';
+    if (kind === '自定义目标前缀' || remote === 'team/origin') base = 'refs/remotes/team/origin/main';
+    if (kind === '自定义源和目标通配') base = 'refs/remotes/team/heads/release-stable';
     const root = repo({ reviewFlow: 'pr', base });
     git(root, ['remote', 'add', 'team', '.']);
-    if (kind === '两个远端') {
-      git(root, ['remote', 'add', 'other', '.']);
-      git(root, ['config', 'remote.other.fetch', 'refs/heads/trunk:' + base]);
-    } else if (kind === '同一远端两条映射') {
-      git(root, ['config', '--add', 'remote.team.fetch', 'refs/heads/trunk:' + base]);
-    } else {
-      git(root, ['config', 'remote.team.fetch', 'refs/tags/*:refs/remotes/team/*']);
-    }
+    if (remote !== 'team') git(root, ['config', 'remote.' + remote + '.url', '.']);
+    git(root, ['config', ...(add ? ['--add'] : []), 'remote.' + remote + '.fetch', fetch]);
     git(root, ['update-ref', base, 'main']);
-    const check = (e) => {
-      assert.ok(e.message.includes(base), e.message);
-      assert.match(e.message, /无法唯一确定.*modules\.gate\.base.*refs\/heads.*fetch refspec/);
-      if (kind === '没有分支映射') assert.match(e.message, /无映射|命中.*无|映射.*无/);
-      else {
-        assert.match(e.message, /team.*main/);
-        assert.ok(e.message.includes(kind === '两个远端' ? 'other' : 'team'));
-        assert.match(e.message, /trunk/);
-      }
+    const check = (error) => {
+      assert.ok(error.message.includes(base), error.message);
+      assert.match(error.message, remote === 'team' ? /标准配置/ : /同一引用|多个远端/);
+      assert.ok(error.message.includes('请在 modules.gate.base 写成 refs/heads/<分支名>，或把该远端的 fetch refspec 改回标准形式'));
       return true;
     };
     assert.throws(() => splitRemoteRef(root, base), check);
