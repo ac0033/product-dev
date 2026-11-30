@@ -142,14 +142,18 @@ export function onlyDeletes(updates) {
 /** 把本地或远端跟踪分支换算成推送目标。空树和非分支基准没有对应目标；解析出错时拒绝放行。 */
 function basePushRef(root, base) {
   if (base === EMPTY_TREE) return null;
-  const ref = /^(?:refs\/remotes\/)?([^/]+)\/HEAD$/.exec(base);
-  const result = ref
-    ? git(root, ['symbolic-ref', `refs/remotes/${ref[1]}/HEAD`])
-    : git(root, ['rev-parse', '--symbolic-full-name', '--verify', base]);
+  const result = git(root, ['rev-parse', '--symbolic-full-name', '--verify', base]);
   if (!result.ok || result.err.trim()) throw new Error(`无法确定基准分支 ${base} 的推送目标：${result.err.trim()}`);
-  const full = result.out.trim();
+  let full = result.out.trim();
   if (full.startsWith('refs/heads/')) return full;
-  if (full.startsWith('refs/remotes/')) return 'refs/heads/' + splitRemoteRef(root, full).branch;
+  if (full.startsWith('refs/remotes/')) {
+    for (let i = 0; i < 5; i++) {
+      const sym = git(root, ['symbolic-ref', '--quiet', full]);
+      if (!sym.ok) return 'refs/heads/' + splitRemoteRef(root, full).branch;
+      full = sym.out.trim();
+    }
+    throw new Error(`无法确定基准分支 ${base} 的推送目标：符号引用嵌套过深`);
+  }
   return null;
 }
 
@@ -170,7 +174,8 @@ export function pushRefProblems(root, config, updates) {
   for (const u of branches) {
     if (u.remoteRef === protectedRef) {
       const cause = config.protectBase === true ? 'protectBase 已开启' : '复审流程为 pr';
-      problems.push(`不允许直接推送基准分支 ${protectedRef.slice('refs/heads/'.length)}（${cause}）：走功能分支 → PR → merge.mjs 合并入口；确要例外，先经 PR 在主干上把 modules.gate.protectBase 改为 false`);
+      const entry = config.reviewFlow === 'pr' ? 'merge.mjs 合并入口' : '项目约定的合并入口';
+      problems.push(`不允许直接推送基准分支 ${protectedRef.slice('refs/heads/'.length)}（${cause}）：走功能分支 → PR → ${entry}；确要例外，先经 PR 在主干上把 modules.gate.protectBase 改为 false`);
       continue;
     }
     if (ZERO_SHA.test(u.localSha)) continue;

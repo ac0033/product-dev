@@ -381,6 +381,7 @@ jobs:
     runs-on: ${linux}
     outputs:
       code: \${{ steps.skip.outputs.skip == 'true' && 'false' || steps.diff.outputs.code }}
+      skip: \${{ steps.skip.outputs.skip }}
       reason: \${{ steps.skip.outputs.reason }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -429,12 +430,13 @@ ${testEnvBlock}
           CHANGES: \${{ needs.changes.result }}
           TEST: \${{ needs.test.result }}
           CODE: \${{ needs.changes.outputs.code }}
+          SKIP: \${{ needs.changes.outputs.skip }}
           REASON: \${{ needs.changes.outputs.reason }}
         run: |
           [ "$CHANGES" = success ] || { echo "changes: $CHANGES"; exit 1; }
           if [ "$CODE" = true ]; then
             [ "$TEST" = success ] || { echo "test: $TEST"; exit 1; }
-          elif [ -n "$REASON" ]; then
+          elif [ "$SKIP" = true ] && [ -n "$REASON" ]; then
             echo "测试已跳过：$REASON"
           else
             echo "只改免审文档：测试已跳过"

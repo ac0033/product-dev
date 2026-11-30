@@ -363,6 +363,15 @@ function installCliFixture() {
     if (args[0] === 'pr' && args[1] === 'merge') return { status: 0, stdout: '', stderr: '' };
     throw new Error('未预期的 gh 调用：' + args.join(' '));
   };
+  if (process.env.EK_TEST_BREAK_CONFIG_ON) {
+    const originalRename = fs.renameSync;
+    fs.renameSync = (src, dest) => {
+      originalRename(src, dest);
+      if (path.resolve(dest) === path.resolve(process.env.EK_TEST_BREAK_CONFIG_ON)) {
+        fs.writeFileSync(path.join(process.cwd(), 'engineering.config.json'), '{');
+      }
+    };
+  }
   require('node:module').syncBuiltinESMExports();
 }
 

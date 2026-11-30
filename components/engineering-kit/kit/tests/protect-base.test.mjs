@@ -34,12 +34,17 @@ function deletion(root, target) {
   return `(delete) ${zero} ${target} ${base}\n`;
 }
 
-function blocked(result, branch, cause) {
+function blocked(result, branch, cause, flow = 'pr') {
   const problem = result.problems.find((p) => p.includes(`不允许直接推送基准分支 ${branch}`));
   assert.ok(problem, `应指出受保护的 ${branch}，实际问题：${JSON.stringify(result.problems)}`);
   assert.equal(result.ok, false);
   assert.match(problem, cause);
-  assert.match(problem, /功能分支.*PR.*merge\.mjs/);
+  if (flow === 'pr') {
+    assert.match(problem, /功能分支.*PR.*merge\.mjs/);
+  } else {
+    assert.match(problem, /功能分支.*PR.*项目约定的合并入口/);
+    assert.doesNotMatch(problem, /merge\.mjs/);
+  }
   assert.match(problem, /PR.*modules\.gate\.protectBase.*false/);
 }
 
@@ -60,7 +65,7 @@ test('B8：pre-push 流程默认放行对基准分支的更新', () => {
 
 test('B8：显式 true 在 pre-push 流程拦截更新', () => {
   const root = repo({ reviewFlow: 'pre-push', protectBase: true });
-  blocked(verifyPush({ root, stdin: update(root) }), 'main', /protectBase 已开启/);
+  blocked(verifyPush({ root, stdin: update(root) }), 'main', /protectBase 已开启/, 'pre-push');
 });
 
 test('B8：显式 false 在 pr 流程放行更新', () => {
@@ -106,7 +111,7 @@ test('B8：功能分支关闭保护仍按基准提交上的 true 拦截', () => 
   const root = repo({ reviewFlow: 'pre-push', protectBase: true });
   setGate(root, { base: 'main', reviewFlow: 'pre-push', protectBase: false });
   commitAll(root, '分支修改保护设置');
-  blocked(verifyPush({ root, stdin: deletion(root, 'refs/heads/main') }), 'main', /protectBase 已开启/);
+  blocked(verifyPush({ root, stdin: deletion(root, 'refs/heads/main') }), 'main', /protectBase 已开启/, 'pre-push');
 });
 
 test('C-H1：远端名含斜杠时只保护其 fetch refspec 对应的基准分支', () => {
@@ -216,3 +221,28 @@ for (const [kind, remote, fetch, add] of [
     assert.throws(() => verifyPush({ root, stdin: update(root, 'refs/heads/topic') + deletion(root, 'refs/heads/old') }), check);
   });
 }
+
+test('本地短分支名 release/HEAD 正常保护该分支，不当作远端符号 HEAD', () => {
+  const root = repo({ reviewFlow: 'pr', base: 'release/HEAD' });
+  git(root, ['branch', 'release/HEAD', 'main']);
+  for (const action of [update, deletion]) {
+    blocked(verifyPush({ root, stdin: action(root, 'refs/heads/release/HEAD') }), 'release/HEAD', /复审流程为 pr/);
+    allowed(verifyPush({ root, stdin: action(root, 'refs/heads/main') }));
+  }
+});
+
+test('显式远端符号 HEAD 仍按指向的远端分支保护', () => {
+  const root = repo({ reviewFlow: 'pr', base: 'origin/HEAD' });
+  git(root, ['remote', 'add', 'origin', '.']);
+  git(root, ['update-ref', 'refs/remotes/origin/trunk', 'main']);
+  git(root, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/trunk']);
+  blocked(verifyPush({ root, stdin: update(root, 'refs/heads/trunk') }), 'trunk', /复审流程为 pr/);
+  allowed(verifyPush({ root, stdin: update(root, 'refs/heads/main') }));
+});
+
+test('基准分支拦截指引按生效的 reviewFlow 区分 merge.mjs 与项目约定的合并入口', () => {
+  const prRoot = repo({ reviewFlow: 'pr', protectBase: true });
+  blocked(verifyPush({ root: prRoot, stdin: update(prRoot) }), 'main', /protectBase 已开启/, 'pr');
+  const prePushRoot = repo({ reviewFlow: 'pre-push', protectBase: true });
+  blocked(verifyPush({ root: prePushRoot, stdin: update(prePushRoot) }), 'main', /protectBase 已开启/, 'pre-push');
+});

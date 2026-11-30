@@ -438,3 +438,12 @@ test('B10：生成的 ci-gate 用跳过依据或免审文档文案解释结果',
   assert.ok(source.test(message) || (envName && new RegExp(`\\$\\{?${envName}\\b`).test(message)), message);
   assert.match(gate, /只改免审文档：测试已跳过/);
 });
+
+test('生成的 ci-gate 仅在 main-skip 的 skip 为 true 时引用 REASON，否则保留只改文档说明', () => {
+  const wf = renderCiWorkflow(WF);
+  const changes = workflowBlock(wf, 2, 'changes');
+  assert.match(workflowBlock(changes, 4, 'outputs'), /^\s*skip:\s*\$\{\{\s*steps\.skip\.outputs\.skip\s*\}\}\s*$/m);
+  const gate = workflowBlock(wf, 2, 'ci-gate');
+  assert.match(gate, /^\s*SKIP:\s*\$\{\{\s*needs\.changes\.outputs\.skip\s*\}\}\s*$/m);
+  assert.match(gate, /elif \[ "\$SKIP" = true \] && \[ -n "\$REASON" \]; then\n\s+echo "测试已跳过：\$REASON"\n\s+else\n\s+echo "只改免审文档：测试已跳过"/);
+});

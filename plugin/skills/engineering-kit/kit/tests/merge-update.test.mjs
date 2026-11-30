@@ -457,3 +457,66 @@ test('R2 C-M2：队列首个 CI 查询超时后释放锁，可再次取得', asy
   assert.ok(view.calls.every((args) => args[1] !== 'merge'));
   assert.equal(withLock(root, 'merge-queue', () => true), true);
 });
+
+test('updatedHead 查询阻塞或超时时返回失败并释放队列锁，且按剩余预算约束查询', async () => {
+  for (const mode of ['ETIMEDOUT', 'EK_GH_TIMEOUT']) {
+    const { root, remote, bases, heads } = await remoteRepo(1);
+    git(remote, ['update-ref', 'refs/heads/main', bases[1]]);
+    const clock = ciClock();
+    const budgets = [];
+    let afterUpdate = false;
+    let polls = 0;
+    let mergedCount = 0;
+    const gh = (args, _cwd, opts) => {
+      if (args[0] === 'api') {
+        afterUpdate = true;
+        git(remote, ['update-ref', 'refs/pull/7/head', heads[1]]);
+        return success;
+      }
+      if (args[0] === 'pr' && args[1] === 'merge') { mergedCount++; return success; }
+      if (args[0] === 'pr' && args[1] === 'view') {
+        if (!afterUpdate) return { status: 0, stdout: JSON.stringify(ciView(heads[0])), stderr: '' };
+        budgets.push(opts?.timeoutMs);
+        if (polls++ === 0) return { status: 0, stdout: JSON.stringify(ciView(heads[0])), stderr: '' };
+        if (mode === 'ETIMEDOUT') return { error: Object.assign(new Error('超时'), { code: 'ETIMEDOUT' }) };
+        throw Object.assign(new Error('查询超时'), { code: 'EK_GH_TIMEOUT' });
+      }
+      throw new Error('意外的 gh 调用：' + args.join(' '));
+    };
+    const result = gate.mergeWithUpdate({ root, pr: '7', gh, ...clock });
+    assert.equal(result.ok, false, mode);
+    assert.deepEqual(budgets, [60000, 40000], mode);
+    assert.match(result.problems.join(' '), /更新后确认超时.*剩余预算/, mode);
+    assert.equal(mergedCount, 0, mode);
+    assert.deepEqual(heldLocks(root), [], mode);
+    assert.equal(withLock(root, 'merge-queue', () => true), true, mode);
+  }
+});
+
+test('updatedHead 超过 60 秒截止才返回新头时不接受并释放队列锁', async () => {
+  const { root, remote, bases, heads } = await remoteRepo(1);
+  git(remote, ['update-ref', 'refs/heads/main', bases[1]]);
+  const clock = ciClock();
+  let afterUpdate = false;
+  let mergedCount = 0;
+  const gh = (args) => {
+    if (args[0] === 'api') {
+      afterUpdate = true;
+      git(remote, ['update-ref', 'refs/pull/7/head', heads[1]]);
+      return success;
+    }
+    if (args[0] === 'pr' && args[1] === 'merge') { mergedCount++; return success; }
+    if (args[0] === 'pr' && args[1] === 'view') {
+      if (!afterUpdate) return { status: 0, stdout: JSON.stringify(ciView(heads[0])), stderr: '' };
+      clock.sleep(60001);
+      return { status: 0, stdout: JSON.stringify(ciView(heads[1])), stderr: '' };
+    }
+    throw new Error('意外的 gh 调用：' + args.join(' '));
+  };
+  const result = gate.mergeWithUpdate({ root, pr: '7', gh, ...clock });
+  assert.equal(result.ok, false);
+  assert.match(result.problems.join(' '), /更新后确认超时.*上限之后/);
+  assert.equal(mergedCount, 0);
+  assert.deepEqual(heldLocks(root), []);
+  assert.equal(withLock(root, 'merge-queue', () => true), true);
+});

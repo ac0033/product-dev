@@ -497,16 +497,13 @@ export function recordTests({ root, config, patterns = config.testReports, start
     if (why) throw new Error(`台账条目不合格（${why}），本次不写`);
   }
   // 检查文件末尾和追加放在同一把锁里（锁按解析符号链接后的实际目标文件区分，显式 --out 经别名指向同一文件时也互斥）
-  const target = path.resolve(out ?? ledgerFile(root));
-  withLock(root, ledgerLockName(target), () => appendEntries(target, entries), '测试台账的写入锁');
+  const target = ledgerTarget(out ?? ledgerFile(root));
+  withLock(root, lockNameForTarget(target), () => appendEntries(target, entries), '测试台账的写入锁');
   return entries;
 }
 
-/**
- * 台账写锁的名字：按实际目标文件取，符号链接和真实路径是同一把锁。文件还不存在时解析最近的已存在上级目录再接上剩下的部分，
- * 经目录链接访问同一个文件也得到同样的名字。
- */
-export function ledgerLockName(file) {
+/** 解析台账的实际目标路径（跟随文件与目录链接，POSIX 按文件系统次序处理 ..），供写锁与追加共用。 */
+function ledgerTarget(file) {
   // 文件本身是符号链接（含指向尚不存在的目标）时先跟到链接的目标：追加写会跟随链接，锁要锁在写入真正落到的文件上
   let abs = physicalPath(file);
   for (let hops = 0; hops < 40; hops++) {
@@ -530,8 +527,20 @@ export function ledgerLockName(file) {
       current = parent;
     }
   }
-  const target = path.join(real, ...rest);
+  return path.join(real, ...rest);
+}
+
+/** 按解析后的目标路径生成锁名。 */
+function lockNameForTarget(target) {
   return 'test-ledger-' + createHash('sha256').update(target.toLowerCase()).digest('hex').slice(0, 16);
+}
+
+/**
+ * 台账写锁的名字：按实际目标文件取，符号链接和真实路径是同一把锁。文件还不存在时解析最近的已存在上级目录再接上剩下的部分，
+ * 经目录链接访问同一个文件也得到同样的名字。
+ */
+export function ledgerLockName(file) {
+  return lockNameForTarget(ledgerTarget(file));
 }
 
 /**
