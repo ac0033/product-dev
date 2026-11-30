@@ -526,28 +526,59 @@ function replaceFile(file, text) {
   }
 }
 
-/** 本机的修复路径申报：git 公共目录 pr/<编号>/risks.json，由 risks 在 PR 锁内写，PR 的提交改不到。返回把它恢复成写之前样子的函数。 */
-function saveDeclaredFixedIn(root, no, latest, entries) {
-  const file = prRecordFile(root, no, 'risks');
-  const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
-  // 上一代申报落盘保留：进程在两份文件之间退出时，已提交的旧风险登记仍能和上一代申报对上（declaredFixedIn 两代都读）
-  if (before !== null) replaceFile(prRecordFile(root, no, 'risks.prev'), before);
-  const record = { pr: no, failHead: latest.head, round: latest.index, at: new Date().toISOString(),
-    entries: entries.map((e) => ({ key: riskKey(e), findingSha: e.findingSha, fixedIn: e.fixedIn, summary: e.summary, summarySha: summaryFingerprint(e.summary) })) };
-  replaceFile(file, JSON.stringify(record, null, 2) + '\n');
-  return () => replaceFile(file, before);
+// 申报的文件：当前一代 risks.json，被替换下来的各代 risks.g<指纹>.json，以及 0.11.0 及更早留下的上一代 risks.prev.json
+const DECLARATION_FILE = /^risks(?:\.g[0-9a-f]{16}|\.prev)?\.json$/;
+
+/** 某个 PR 的本机申报文件（当前一代在前）；目录不存在时为空。 */
+function declarationFiles(root, no) {
+  const dir = path.dirname(prRecordFile(root, no, 'risks'));
+  let names = [];
+  try { names = fs.readdirSync(dir).filter((n) => DECLARATION_FILE.test(n)); } catch { return []; }
+  return names.sort((a, b) => (a === 'risks.json' ? -1 : b === 'risks.json' ? 1 : a.localeCompare(b))).map((n) => path.join(dir, n));
+}
+
+function readDeclaration(file) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
 }
 
 /**
- * 读本机的修复路径申报（当前一代 risks.json 和上一代 risks.prev.json），只取针对当前失败提交与轮次的；
+ * 本机的修复路径申报：git 公共目录 pr/<编号>/risks.json，由 risks 在 PR 锁内写，PR 的提交改不到。
+ * 返回 { restore, prune }：restore 把当前一代恢复成写之前的样子；prune 清理过期的各代，在风险登记替换成功之后才调用。
+ * 被替换下来的每一代都按内容指纹留一份（risks.g<指纹>.json）：连续几次 risks 都在替换风险登记前中断，
+ * 或写风险登记失败，仍与已提交风险登记对得上的那一代申报也不会丢（declaredFixedIn 读全部各代）。
+ * 只有成功读出并确认针对别的失败提交或轮次的才清理；读不出、解析不了或字段不全的一律保留。
+ */
+function saveDeclaredFixedIn(root, no, latest, entries) {
+  const file = prRecordFile(root, no, 'risks');
+  const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
+  if (before !== null) {
+    const generation = 'risks.g' + crypto.createHash('sha256').update(before).digest('hex').slice(0, 16);
+    replaceFile(prRecordFile(root, no, generation), before);
+  }
+  const prune = () => {
+    for (const old of declarationFiles(root, no)) {
+      if (path.basename(old) === 'risks.json') continue;
+      const record = readDeclaration(old);
+      // 与 declaredFixedIn 同一套结构要求：结构不全的（缺 entries 等）读取端不认，也不当成“确认过期”删掉
+      const known = typeof record?.failHead === 'string' && Number.isInteger(record.round) && Array.isArray(record.entries);
+      if (known && (record.failHead !== latest.head || record.round !== latest.index)) fs.rmSync(old, { force: true });
+    }
+  };
+  const record = { pr: no, failHead: latest.head, round: latest.index, at: new Date().toISOString(),
+    entries: entries.map((e) => ({ key: riskKey(e), findingSha: e.findingSha, fixedIn: e.fixedIn, summary: e.summary, summarySha: summaryFingerprint(e.summary) })) };
+  replaceFile(file, JSON.stringify(record, null, 2) + '\n');
+  return { restore: () => replaceFile(file, before), prune };
+}
+
+/**
+ * 读本机的修复路径申报（当前一代 risks.json 和保留下来的各代），只取针对当前失败提交与轮次的；
  * 返回 身份 → 候选数组（当前一代在前）。没有或对不上时返回空表。
  */
 function declaredFixedIn(root, no, latest) {
   const map = new Map();
   if (!latest) return map;
-  for (const name of ['risks', 'risks.prev']) {
-    let record = null;
-    try { record = JSON.parse(fs.readFileSync(prRecordFile(root, no, name), 'utf8')); } catch { continue; }
+  for (const name of declarationFiles(root, no)) {
+    const record = readDeclaration(name);
     if (record?.failHead !== latest.head || record.round !== latest.index || !Array.isArray(record.entries)) continue;
     for (const e of record.entries) {
       if (typeof e?.key === 'string' && typeof e.findingSha === 'string' && Array.isArray(e.fixedIn) && e.fixedIn.every(isRepoPath)) {
@@ -644,8 +675,8 @@ export function writeRisks({ root, pr, fixedIn = [], sharedSummary = [] }) {
     const content = kept.concat(entries.map((e) => JSON.stringify(e))).join('\n') + '\n';
     fs.mkdirSync(path.dirname(file), { recursive: true });
     // 两份文件一起生效：先写本机申报（git 公共目录，PR 的提交改不到；close 与合并入口只认它），再替换工作区的风险登记；
-    // 风险登记没换成就把申报恢复成原来的样子。进程在两步之间被终止时，申报新、登记旧：close 会报缺条目，重跑 risks 即可（两步都是整份替换，可重复执行）
-    const restore = saveDeclaredFixedIn(root, no, state.latest, entries);
+    // 风险登记没换成就把申报恢复成原来的样子。进程在两步之间被终止时，申报新、登记旧：已提交的旧风险登记仍能和保留下来的旧申报对上，照常 close；要换成新申报就重跑 risks（两步都是整份替换，可重复执行）
+    const { restore, prune } = saveDeclaredFixedIn(root, no, state.latest, entries);
     const tmp = file + '.' + crypto.randomUUID() + '.tmp';
     try {
       fs.writeFileSync(tmp, content, { flag: 'wx' });
@@ -656,6 +687,8 @@ export function writeRisks({ root, pr, fixedIn = [], sharedSummary = [] }) {
       catch (re) { throw new Error(e.message + '；本机申报也没能恢复（' + re.message + '）：风险登记与本机申报可能对不上，修好原因后重跑 review.mjs risks'); }
       throw e;
     } finally { try { fs.rmSync(tmp, { force: true }); } catch { /* 清理暂存文件失败不盖过写入本身的结果 */ } }
+    // 风险登记已经换成功：现在才清理过期的申报各代（清理失败不影响本次结果，下次 risks 再清）
+    try { prune(); } catch { /* 留下的过期申报不影响收口 */ }
     // 提醒放在下一步指引之前：旧格式原文可能在当前文件里，也可能只在还没推送的提交里
     const out = ['已写入 ' + entries.length + ' 条风险登记到 ' + config.riskRegister];
     const legacy = legacyLines(content);

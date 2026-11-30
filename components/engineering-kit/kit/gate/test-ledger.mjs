@@ -10,7 +10,8 @@ import { normalizeConfig } from './config.mjs';
 import { CONFIG_FILE, diffNames, git, gitCommonDir, headInfo, isMain, matchesAny, repoRoot, withLock } from './lib.mjs';
 
 const SCHEMA = 'ek-test-ledger/1';
-const UNKNOWN = '（未知文件）';
+export const UNKNOWN_FILE = '（未知文件）';
+const UNKNOWN = UNKNOWN_FILE;
 const DAY = 86400000;
 const entities = { lt: '<', gt: '>', amp: '&', quot: '"', apos: "'" };
 
@@ -25,8 +26,16 @@ function fileName(value, root) {
 
 function owningFile(attrs, suite, root) {
   if (attrs.file || suite.file) return fileName(attrs.file || suite.file, root);
-  const pythonFile = attrs.classname && attrs.classname.replaceAll('.', '/') + '.py';
-  for (const guess of [suite.name, attrs.classname, pythonFile]) {
+  // pytest 的 classname 是点分模块名，类方法用例后面还带测试类名（tests.test_a.TestA，嵌套类再往后接）：
+  // 除整串外，只再试去掉末尾 Test 开头的类名段（pytest 默认的类名约定）之后的模块路径，不随意截短，免得记到无关的同名前缀文件上；
+  // 类名不按 Test 开头（项目改了 python_classes）时无法靠名字区分，请让报告带 file 属性
+  const parts = attrs.classname ? attrs.classname.split('.') : [];
+  let end = parts.length;
+  while (end > 1 && /^Test/.test(parts[end - 1])) end--;
+  // 从最长的模块路径起逐个边界验证，先命中存在的文件者胜（Test 开头的模块段因此优先按模块认）
+  const pythonFiles = [];
+  for (let n = parts.length; n >= end && n > 0; n--) pythonFiles.push(parts.slice(0, n).join('/') + '.py');
+  for (const guess of [suite.name, attrs.classname, ...pythonFiles]) {
     if (!guess) continue;
     const rel = fileName(guess, root);
     if (path.win32.isAbsolute(rel) || rel === '..' || rel.startsWith('../')) continue;
@@ -280,13 +289,19 @@ export function buildReport(entries, { now = Date.now(), sinceDays = null, stale
   if (!entries.length && testFiles === null) return { empty: true };
   const byFile = new Map(), byLayer = new Map();
   const commandLevel = { count: 0, notes: Object.create(null) };
+  const unattributed = { count: 0, pass: 0, fail: 0, skip: 0 };
   for (const { file, layer, result, note } of recent) {
     if (file === null) {
       commandLevel.count++;
       commandLevel.notes[note] = (commandLevel.notes[note] ?? 0) + 1;
       continue;
     }
-    if (file === UNKNOWN) continue;
+    if (file === UNKNOWN) {
+      // 归属不到文件的用例不进文件和层级统计，但失败不能在报告里消失：单列出来
+      unattributed.count++;
+      unattributed[result]++;
+      continue;
+    }
     if (!byFile.has(file)) byFile.set(file, { file, pass: 0, fail: 0, skip: 0 });
     byFile.get(file)[result]++;
     if (!byLayer.has(layer)) byLayer.set(layer, { name: layer, files: new Set(), runs: 0, failures: 0 });
@@ -299,7 +314,7 @@ export function buildReport(entries, { now = Date.now(), sinceDays = null, stale
   const layers = [...byLayer.values()].map((l) => ({ ...l, files: l.files.size, failureRate: l.failures / l.runs }));
   const report = { count: recent.length, alwaysPass: files.filter((f) => f.pass && !f.fail && !f.skip).map((f) => f.file),
     alwaysFail: files.filter((f) => f.fail && !f.pass && !f.skip).map((f) => f.file),
-    flaky: files.filter((f) => f.pass && f.fail), layers, commandLevel, windowEmpty: !recent.length };
+    flaky: files.filter((f) => f.pass && f.fail), layers, commandLevel, unattributed, windowEmpty: !recent.length };
   if (testFiles !== null) {
     // 长期未运行按全部历史算，不受时间窗口限制：窗口里没有记录时也照样列出
     const active = new Set(entries.filter((e) => Date.parse(e.at) >= time - staleDays * DAY).map((e) => e.file));
@@ -318,46 +333,146 @@ export function formatReport(report) {
   section('时过时不过', report.flaky.map((f) => `${f.file}（通过 ${f.pass} 次、失败 ${f.fail} 次）`));
   section('各层测试', report.layers.map((l) => `${l.name}：${l.files} 个文件，运行 ${l.runs} 次，失败 ${l.failures} 次，失败率 ${(l.failureRate * 100).toFixed(1)}%`));
   if (report.untriggered) section('长期未运行', report.untriggered);
+  if (report.unattributed?.count) lines.push(`未归属文件的记录 ${report.unattributed.count} 条（通过 ${report.unattributed.pass}、失败 ${report.unattributed.fail}、跳过 ${report.unattributed.skip}）：报告里的用例找不到对应的测试文件，检查 JUnit 的 file 属性或 testsuite 名称`);
   section(`命令级记录 ${report.commandLevel.count} 条`, Object.entries(report.commandLevel.notes).map(([note, n]) => `${note}：${n} 条`));
   return lines.join('\n');
 }
 
-/**
- * 收集与 glob 或字面路径匹配的 JUnit 文件。闸门可用 startedAt 排除旧报告。confine 为 true（报告路径来自项目配置）时，
- * 只收真实路径在仓库根之内的文件（不跟着符号链接读到仓库外）；命令行显式给的 --junit 不受此限。
- * 返回 [{ path, text }]；匹配到但读不出的返回 { path, error }（错误码），读的过程中消失的文件当作没找到。
- */
-export function readReports(root, patterns, startedAt = -Infinity, { confine = false } = {}) {
-  const files = new Set();
-  const realRoot = confine ? fs.realpathSync(root) : null;
-  const inside = (file) => {
-    const rel = path.relative(realRoot, file);
-    return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
-  };
+/** 报告的“有没有被改过”的标记：修改时间和状态变更时间（纳秒；后者不能被改回去，原地改写并还原修改时间也会变）、大小和文件编号。 */
+const signature = (stat) => `${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}:${stat.ino}`;
+
+/** 配置来源的模式在词法上就越出仓库（绝对路径、盘符、含 .. 段）：不交给 glob 枚举，免得去遍历仓库外的目录。 */
+function escapingPattern(normalized) {
+  return normalized.startsWith('/') || /^[A-Za-z]:/.test(normalized) || normalized.split('/').includes('..');
+}
+
+/** 与 glob 或字面路径匹配的候选报告（绝对路径，已排序）；glob 本身出错记进 errors。confine 时先排除词法越界的模式。 */
+function reportCandidates(root, patterns, { confine = false } = {}) {
+  const found = new Set();
+  const errors = [];
   for (const pattern of patterns) {
     const normalized = pattern.replaceAll('\\', '/');
-    const candidates = /[*?[\]{}]|[!+@]\(/.test(normalized) ? fs.globSync(normalized, { cwd: root }) : [normalized];
-    for (const candidate of candidates) {
-      const file = path.resolve(root, candidate);
-      const stat = fs.statSync(file, { throwIfNoEntry: false });
-      if (!stat?.isFile() || stat.mtimeMs < startedAt) continue;
-      if (confine) {
-        let real;
-        try { real = fs.realpathSync(file); } catch { continue; }
-        if (!inside(real)) continue;
-      }
-      files.add(file);
+    if (confine && escapingPattern(normalized)) continue;
+    let candidates;
+    try { candidates = /[*?[\]{}]|[!+@]\(/.test(normalized) ? fs.globSync(normalized, { cwd: root }) : [normalized]; } catch (error) {
+      errors.push({ path: normalized, error: error.code ?? error.message });
+      continue;
     }
+    for (const candidate of candidates) found.add(path.resolve(root, candidate));
   }
-  const out = [];
-  for (const file of [...files].sort()) {
+  return { files: [...found].sort(), errors };
+}
+
+// 命令前读不出某个候选的状态：命令后无法确认它有没有被这条命令改过，只单列这一个候选，其余照常
+const UNKNOWN_MARK = '（命令前状态读不出）';
+
+/** 配置来源的路径在词法上是否落在仓库之外（含 .. 和另一个盘符）；这样的候选不探测、不打开。 */
+function outsideRepo(root, file) {
+  const rel = path.relative(path.resolve(root), file);
+  return rel === '' || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel);
+}
+
+/**
+ * 命令运行前各候选报告的标记（闸门在每个测试命令前取一份，命令后只收标记变了的）。不存在的候选不记；
+ * confine 为 true（配置来源）时与采集同一个边界：词法越界的候选不探测。单个候选读状态出错只记它为“读不出”；
+ * 候选枚举（glob）本身出错时抛错（调用方把它当“基线不可用”：这条命令写了哪些报告无法确认，降级为命令级记录）。
+ */
+export function snapshotReports(root, patterns, { confine = false } = {}) {
+  const marks = new Map();
+  const { files, errors } = reportCandidates(root, patterns, { confine });
+  if (errors.length) throw Object.assign(new Error(errors[0].error), { code: errors[0].error });
+  for (const file of files) {
+    if (confine && outsideRepo(root, file)) continue;
     try {
-      out.push({ path: file, text: fs.readFileSync(file, 'utf8') });
+      const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+      if (stat?.isFile()) marks.set(file, signature(stat));
+    } catch { marks.set(file, UNKNOWN_MARK); }
+  }
+  return marks;
+}
+
+/** 仓库根到文件的每一级目录和文件本身都不是符号链接或联接（lstat 不跟随链接）。 */
+function linkFree(realRoot, root, file) {
+  const parts = path.relative(path.resolve(root), file).split(path.sep).filter(Boolean);
+  let current = realRoot;
+  for (const part of parts) {
+    current = path.join(current, part);
+    if (fs.lstatSync(current).isSymbolicLink()) return false;
+  }
+  return true;
+}
+
+/**
+ * 已打开的描述符是否确在仓库根之内。Linux 上由内核给出描述符对应的真实路径（不再经路径解析，没有检查与使用之间的空隙）；
+ * 没有这个机制的平台只能尽力而为：仓库内各级路径都不是链接，且描述符与仓库内同一路径上的文件是同一个文件，
+ * 对路径的核对前后各做一次（链接在两次之间换进换出的窗口比单次检查小，但不能完全排除）。
+ */
+function descriptorInside(fd, stat, { realRoot, root, file, inside }) {
+  if (process.platform === 'linux') {
+    let real;
+    try { real = fs.readlinkSync(`/proc/self/fd/${fd}`); } catch { real = null; }
+    if (real !== null) return !real.endsWith(' (deleted)') && inside(real);
+  }
+  const rel = path.relative(path.resolve(root), file);
+  const there = path.join(realRoot, rel);
+  const same = () => {
+    const found = fs.lstatSync(there, { bigint: true });
+    return found.dev === stat.dev && found.ino === stat.ino;
+  };
+  return inside(there) && linkFree(realRoot, root, file) && same() && linkFree(realRoot, root, file);
+}
+
+/**
+ * 收集与 glob 或字面路径匹配的 JUnit 文件。闸门可用 startedAt 排除旧报告，或用 before（snapshotReports 的结果）只收标记变了的。
+ * confine 为 true（报告路径来自项目配置）时，只收真实路径在仓库根之内的文件（不跟着符号链接读到仓库外）；
+ * 命令行显式给的 --junit 不受此限。返回 [{ path, text }]；匹配到但读不出的返回 { path, error }（错误码），读的过程中消失的文件当作没找到。
+ * 每个候选单独处理：先打开（非阻塞，不会卡在没有写入端的管道上），再对已打开的文件描述符核对（普通文件、范围），读的就是核对过的那个文件；
+ * 单个候选出错只单列它，不放弃整批。
+ */
+export function readReports(root, patterns, startedAt = -Infinity, { confine = false, before = null } = {}) {
+  const realRoot = confine ? fs.realpathSync(root) : null;
+  const inside = (file) => !outsideRepo(realRoot, file);
+  const { files, errors } = reportCandidates(root, patterns, { confine });
+  const out = [...errors];
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
+  for (const file of files) {
+    // 配置来源的路径先在词法上排除越出仓库的候选（含 .. 和另一个盘符），不去探测、打开仓库外的文件
+    if (confine && outsideRepo(root, file)) continue;
+    if (before?.get(file) === UNKNOWN_MARK) {
+      out.push({ path: file, error: '命令前的状态读不出，无法确认归属' });
+      continue;
+    }
+    let fd = null;
+    try {
+      // 先看一眼是不是普通文件，省得去打开明显不是的；真正读的是下面打开后核对过的那个
+      if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) continue;
+      fd = fs.openSync(file, flags);
+      const stat = fs.fstatSync(fd, { bigint: true });
+      if (!stat.isFile() || Number(stat.mtimeMs) < startedAt) continue;
+      if (before && before.get(file) === signature(stat)) continue;
+      if (confine && !descriptorInside(fd, stat, { realRoot, root, file, inside })) continue;
+      out.push({ path: file, text: fs.readFileSync(fd, 'utf8') });
     } catch (error) {
-      if (error.code !== 'ENOENT') out.push({ path: file, error: error.code ?? error.message });
+      if (error.code !== 'ENOENT' && error.code !== 'EISDIR') out.push({ path: file, error: error.code ?? error.message });
+    } finally {
+      if (fd !== null) try { fs.closeSync(fd); } catch { /* 关闭失败不影响已读到的内容 */ }
     }
   }
-  return out;
+  return out.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+/** 命令运行前取一份配置的 testReports 标记（闸门在每个测试命令前调用）。 */
+export function snapshotConfiguredReports(root, config) {
+  return snapshotReports(root, config.testReports, { confine: true });
+}
+
+/**
+ * 采集这条命令运行期间新写出或改写的报告（标记与 before 不同的；闸门在每个测试命令结束时调用）。
+ * before 为 null 表示命令前的基线不可用：无法确认哪些报告属于这条命令，返回一条读不出的记录（台账降级为命令级）。
+ */
+export function collectReports(root, config, before) {
+  if (before === null) return config.testReports.length ? [{ path: '（报告基线）', error: '命令前的报告基线读不出，无法确认归属' }] : [];
+  return readReports(root, config.testReports, -Infinity, { confine: true, before });
 }
 
 /**
@@ -366,23 +481,74 @@ export function readReports(root, patterns, startedAt = -Infinity, { confine = f
  */
 export function recordTests({ root, config, patterns = config.testReports, startedAt, exitCode, source = 'local',
   commit, mode = 'full', os: system = { linux: 'linux', win32: 'windows', darwin: 'macos' }[process.platform] ?? null,
-  changed = [], runId, out }) {
+  changed = [], runId, out, batches }) {
   const defaultId = source === 'ci' && process.env.GITHUB_RUN_ID
     ? `ci-${process.env.GITHUB_RUN_ID}-${process.env.GITHUB_RUN_ATTEMPT ?? 1}-${system}` : `${source}-${randomUUID()}`;
   const confine = patterns === config.testReports;
-  const entries = buildEntries({ root, reports: readReports(root, patterns, startedAt, { confine }), testReportsConfigured: patterns.length > 0,
-    testLayers: config.testLayers, exitCode, source, commit: commit === undefined ? headInfo(root).headSha : commit, mode,
-    os: system, changed, at: new Date().toISOString(), runId: runId ?? defaultId });
+  const common = { root, testReportsConfigured: patterns.length > 0, testLayers: config.testLayers, source,
+    commit: commit === undefined ? headInfo(root).headSha : commit, mode, os: system, changed, at: new Date().toISOString(), runId: runId ?? defaultId };
+  // batches：每个测试命令（分组）结束时各自采集的报告和退出码；各分组写同一个报告路径时，前面分组的用例不会被后面覆盖
+  const entries = batches
+    ? batches.flatMap((b) => buildEntries({ ...common, reports: b.reports, exitCode: b.exitCode }))
+    : buildEntries({ ...common, reports: readReports(root, patterns, startedAt, { confine }), exitCode });
   // 写入端与读取端用同一套字段校验：写得进去的行，report 一定读得出
   for (const entry of entries) {
     const why = entryProblem(entry);
     if (why) throw new Error(`台账条目不合格（${why}），本次不写`);
   }
-  // 检查文件末尾和追加放在同一把锁里（锁按实际目标文件区分，显式 --out 指向同一文件时也互斥）
+  // 检查文件末尾和追加放在同一把锁里（锁按解析符号链接后的实际目标文件区分，显式 --out 经别名指向同一文件时也互斥）
   const target = path.resolve(out ?? ledgerFile(root));
-  const lockName = 'test-ledger-' + createHash('sha256').update(target.toLowerCase()).digest('hex').slice(0, 16);
-  withLock(root, lockName, () => appendEntries(target, entries), '测试台账的写入锁');
+  withLock(root, ledgerLockName(target), () => appendEntries(target, entries), '测试台账的写入锁');
   return entries;
+}
+
+/**
+ * 台账写锁的名字：按实际目标文件取，符号链接和真实路径是同一把锁。文件还不存在时解析最近的已存在上级目录再接上剩下的部分，
+ * 经目录链接访问同一个文件也得到同样的名字。
+ */
+export function ledgerLockName(file) {
+  // 文件本身是符号链接（含指向尚不存在的目标）时先跟到链接的目标：追加写会跟随链接，锁要锁在写入真正落到的文件上
+  let abs = physicalPath(file);
+  for (let hops = 0; hops < 40; hops++) {
+    let link = null;
+    try { if (fs.lstatSync(abs).isSymbolicLink()) link = fs.readlinkSync(abs); } catch { break; }
+    if (link === null) break;
+    // 相对链接从链接所在目录的真实位置起算（该目录本身可能是目录链接或联接，Windows 与 POSIX 都一样）
+    let linkDir = path.dirname(abs);
+    try { linkDir = fs.realpathSync(linkDir); } catch { /* 目录读不出就按原样起算 */ }
+    abs = physicalPath(link, linkDir);
+  }
+  const rest = [];
+  let current = abs;
+  let real = null;
+  for (;;) {
+    try { real = fs.realpathSync(current); break; } catch (error) {
+      const parent = path.dirname(current);
+      if (parent === current) { real = abs; rest.length = 0; break; }
+      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+      rest.unshift(path.basename(current));
+      current = parent;
+    }
+  }
+  const target = path.join(real, ...rest);
+  return 'test-ledger-' + createHash('sha256').update(target.toLowerCase()).digest('hex').slice(0, 16);
+}
+
+/**
+ * 路径按文件系统的解析次序化为绝对路径：POSIX 上 .. 作用在已经解析过链接的上一级（目录链接后接 .. 回到链接目标的上级）；
+ * Windows 在访问文件系统之前就按文字折叠 .. ，这里同样处理。base 是相对路径的起点（默认当前目录）。
+ */
+function physicalPath(p, base = process.cwd()) {
+  if (process.platform === 'win32') return path.resolve(base, p);
+  const root = path.isAbsolute(p) ? path.parse(p).root : null;
+  let current = root ?? physicalPath(base);
+  for (const part of p.slice(root?.length ?? 0).split('/')) {
+    if (part === '' || part === '.') continue;
+    if (part === '..') { current = path.dirname(current); continue; }
+    const next = path.join(current, part);
+    try { current = fs.realpathSync(next); } catch { current = next; }
+  }
+  return current;
 }
 
 /** 取两个修订之间的改动文件；git 出错时显式报告原因。 */
@@ -439,7 +605,7 @@ function main([command, ...args]) {
     if (v.source !== undefined && !['local', 'ci'].includes(v.source)) throw new Error('--source 须为 local 或 ci');
     if (v.mode !== undefined && !['full', 'affected'].includes(v.mode)) throw new Error('--mode 须为 full 或 affected');
     if (v.os !== undefined && !['linux', 'windows', 'macos'].includes(v.os)) throw new Error('--os 须为 linux、windows 或 macos');
-    if (v.commit !== undefined && !/^[a-f0-9]{40}$/i.test(v.commit)) throw new Error('--commit 须为 40 位提交号');
+    if (v.commit !== undefined && !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i.test(v.commit)) throw new Error('--commit 须为 40 位（SHA-1）或 64 位（SHA-256）提交号');
     if (v['run-id'] !== undefined && !v['run-id'].trim()) throw new Error('--run-id 不能为空');
     const commit = v.commit ?? headInfo(root).headSha;
     const changed = v['changed-from'] === undefined ? [] : changedBetween(root, v['changed-from'], commit);

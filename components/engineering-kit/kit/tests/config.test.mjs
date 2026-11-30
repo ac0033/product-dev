@@ -171,7 +171,7 @@ test('类型校验（新旧结构共用）：写错类型的字段报错，不�
   assert.doesNotThrow(() => normalizeConfig({ profile: 2 }));
   assert.doesNotThrow(() => normalizeConfig({}));
 });
-// ---------- C2 测试度量新增的四个配置键（规格 spec-CD 第 1 节） ----------
+// ---------- C2 测试度量新增的两个配置键（testLayers、testReports）（规格 spec-CD 第 1 节） ----------
 
 const gateCfg = (gate) => ({ profile: 2, modules: { gate } });
 

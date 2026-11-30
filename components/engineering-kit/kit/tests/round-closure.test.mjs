@@ -984,7 +984,7 @@ test('M3 写完新一代本机申报、还没替换风险登记时进程退出�
   ].join(NL));
   const r = spawnSync(process.execPath, [script, root], { encoding: 'utf8' });
   assert.equal(r.status, 9, r.stderr);
-  assert.ok(fs.existsSync(path.join(prDir(root), 'risks.prev.json')), '上一代申报落盘保留');
+  assert.ok(fs.readdirSync(prDir(root)).some((n) => /^risks\.g[0-9a-f]{16}\.json$/.test(n)), '上一代申报落盘保留');
   must(await closeRound(root, head));
 });
 
@@ -1007,4 +1007,85 @@ test('M3 清理暂存文件出错不会盖过原来的错误和恢复提示（PR
   assert.equal(res.ok, false);
   assert.match(msgOf(res), /注入的风险登记写入失败/);
   assert.doesNotMatch(msgOf(res), /注入的暂存清理失败/);
+});
+
+// ---------- 0.11.0 复审问题的回归（dsh 同步 0.7.0 时 Codex 复审查出） ----------
+
+/** 在子进程里运行 risks，到替换风险登记那一步时退出（模拟被终止），返回退出码。 */
+function interruptedRisks(root, summary) {
+  const mod = new URL('../gate/review.mjs', import.meta.url).href;
+  const script = path.join(tmpDir('ekit-exit-'), 'exit.mjs');
+  fs.writeFileSync(script, [
+    "import fs from 'node:fs';",
+    'import { writeRisks } from ' + JSON.stringify(mod) + ';',
+    'const original = fs.renameSync;',
+    "fs.renameSync = (from, to) => { if (String(to).endsWith('review-risks.jsonl')) process.exit(9); return original(from, to); };",
+    "writeRisks({ root: process.argv[2], pr: '7', fixedIn: ['code:M1=src/other.ts'], sharedSummary: ['code:M1=' + process.argv[3]] });",
+  ].join(NL));
+  return spawnSync(process.execPath, [script, root, summary], { encoding: 'utf8' });
+}
+
+test('F11 连续两次 risks 都在替换风险登记前中断：仍与已提交风险登记匹配的那一代申报还在，照常收口', async () => {
+  const { root } = midRounds();
+  const { head } = await fixAndRecord(root, 3);
+  assert.equal(interruptedRisks(root, '第二次的摘要').status, 9);
+  assert.equal(interruptedRisks(root, '第三次的摘要').status, 9);
+  must(await closeRound(root, head));
+});
+
+test('F12 待推送历史里有 fixedIn 带重复路径的 0.10.0 旧格式行：risks 仍点出那个提交', async () => {
+  const { root } = midRounds();
+  const legacy = { pr: '3', commit: 'a'.repeat(40), round: 1, kind: 'code', id: 'M5', severity: 'medium', location: 'src/x.ts:1', problem: '带重复路径的原文', reason: '理由', fix: '改法', status: '已修、未再复审', fixedIn: ['src/x.ts', 'src/x.ts'] };
+  write(root, REG, JSON.stringify(legacy) + NL);
+  commitAll(root, 'legacy with duplicate paths');
+  const legacyCommit = headOf(root);
+  fs.rmSync(path.join(root, REG));
+  commitAll(root, 'cleaned');
+  const fix = fixCommit(root, 3);
+  const w = must(await writeRisks(root, fix));
+  assert.ok(msgOf(w).includes(legacyCommit.slice(0, 12)), msgOf(w));
+  assert.ok(!msgOf(w).includes('带重复路径的原文'));
+});
+
+test('F18 申报各代的清理：写风险登记失败时不清；读不出、解析不了的各代永远保留；成功后只清确认针对别的轮次的（第 1 轮复审 H2）', async () => {
+  const { root } = midRounds();
+  const { head } = await fixAndRecord(root, 3);
+  const unreadable = path.join(prDir(root), 'risks.g0123456789abcdef.json');
+  const stale = path.join(prDir(root), 'risks.gfedcba9876543210.json');
+  const partial = path.join(prDir(root), 'risks.g2222222222222222.json');
+  fs.writeFileSync(partial, JSON.stringify({ pr: '7', failHead: 'e'.repeat(40), round: 8 }));
+  fs.writeFileSync(unreadable, '{ 不是 JSON');
+  fs.writeFileSync(stale, JSON.stringify({ pr: '7', failHead: 'f'.repeat(40), round: 9, entries: [] }));
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (String(to).endsWith('review-risks.jsonl')) throw Object.assign(new Error('注入的风险登记写入失败（测试）'), { code: 'EIO' });
+    return rename(from, to);
+  };
+  let failed;
+  try { failed = await writeRisks(root, head).catch((e) => ({ ok: false, message: e.message })); } finally { fs.renameSync = rename; }
+  assert.equal(failed.ok, false);
+  assert.ok(fs.existsSync(stale), '风险登记没换成就不清理任何一代');
+  assert.ok(fs.existsSync(unreadable));
+  must(await closeRound(root, head));
+  must(await writeRisks(root, head));
+  assert.ok(fs.existsSync(unreadable), '读不出的一代保留');
+  assert.ok(fs.existsSync(partial), '可解析但结构不全（缺 entries）的一代也保留');
+  assert.equal(fs.existsSync(stale), false, '确认针对别的失败提交与轮次的才清掉');
+});
+
+test('F23 有效的历史申报暂时读不出：风险登记替换成功后它仍在，恢复读取后已提交的旧登记还能收口（第 2 轮复审 M4）', async () => {
+  const { root } = midRounds();
+  const { head } = await fixAndRecord(root, 3);
+  const before = new Set(fs.readdirSync(prDir(root)));
+  must(await writeRisks(root, head, { fixedIn: ['code:M1=src/other.ts'], sharedSummary: ['code:M1=第二次的摘要'] }));
+  const generations = fs.readdirSync(prDir(root)).filter((n) => /^risks\.g[0-9a-f]{16}\.json$/.test(n) && !before.has(n));
+  assert.equal(generations.length, 1, '第二次 risks 把第一代（与已提交登记匹配的那一代）存成了历史代');
+  const read = fs.readFileSync;
+  fs.readFileSync = (p, ...rest) => {
+    if (String(p).endsWith(generations[0])) throw Object.assign(new Error('注入的读取失败（测试）'), { code: 'EBUSY' });
+    return read(p, ...rest);
+  };
+  try { must(await writeRisks(root, head, { fixedIn: ['code:M1=src/third.ts'], sharedSummary: ['code:M1=第三次的摘要'] })); } finally { fs.readFileSync = read; }
+  assert.ok(fs.existsSync(path.join(prDir(root), generations[0])), '读不出的有效历史代没有被当成过期删掉');
+  must(await closeRound(root, head));
 });

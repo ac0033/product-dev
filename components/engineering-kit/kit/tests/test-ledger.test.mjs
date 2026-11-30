@@ -798,3 +798,324 @@ test('R4-9 真实 node:test 的 JUnit 输出：两个文件各一条文件级条
   assert.deepEqual([by['tests/pass.test.mjs'].result, by['tests/pass.test.mjs'].tests, by['tests/pass.test.mjs'].failures], ['pass', 2, 0]);
   assert.deepEqual([by['tests/fail.test.mjs'].result, by['tests/fail.test.mjs'].tests, by['tests/fail.test.mjs'].failures], ['fail', 2, 1]);
 });
+
+// ---------- 0.11.0 复审问题的回归（dsh 同步 0.7.0 时 Codex 复审查出） ----------
+
+test('F1 未归属文件的失败用例不会在报告里消失：report 单列未归属的通过、失败、跳过，formatReport 写出来', async () => {
+  const { buildEntries, buildReport, formatReport } = await lib();
+  const root = repoWithTests();
+  const xml = '<testsuites><testsuite name="s"><testcase name="t" classname="nowhere"><failure message="x"/></testcase><testcase name="u" classname="nowhere"/></testsuite></testsuites>';
+  const entries = buildEntries({ ...BASE_ARGS, root, exitCode: 1, reports: [{ path: 'r.xml', text: xml }] });
+  assert.equal(entries.every((e) => e.file !== null), true, '失败已计入未知文件，不再补命令级记录');
+  const report = buildReport(entries, { now: Date.parse(NOW) });
+  assert.equal(report.unattributed.count, 1);
+  assert.equal(report.unattributed.fail, 1);
+  assert.equal(report.unattributed.pass, 0);
+  assert.match(formatReport(report), /未归属文件的记录 1 条（通过 0、失败 1、跳过 0）/);
+  assert.equal(buildReport([entry()], { now: Date.parse(NOW) }).unattributed.count, 0);
+  assert.doesNotMatch(formatReport(buildReport([entry()], { now: Date.parse(NOW) })), /未归属/, '没有未归属记录时不加这一行');
+});
+
+test('F2 台账锁按实际目标文件取名：经目录链接（Windows 用目录联接）访问同一个文件是同一把锁，被占用的锁挡得住别名路径的写入', async () => {
+  const { ledgerLockName, recordTests, metricsConfig } = await lib();
+  const { withLock } = await import('../gate/lib.mjs');
+  const root = repoWithTests();
+  const dir = tmpDir('ekit-f2-');
+  const folder = path.join(dir, 'folder');
+  const alias = path.join(dir, 'alias');
+  fs.mkdirSync(folder);
+  fs.symlinkSync(folder, alias, 'junction');
+  const real = path.join(folder, 'ledger.jsonl');
+  fs.writeFileSync(real, JSON.stringify(entry({ runId: 'old' })));
+  const viaAlias = path.join(alias, 'ledger.jsonl');
+  assert.equal(ledgerLockName(viaAlias), ledgerLockName(real));
+  assert.equal(ledgerLockName(path.join(alias, 'new.jsonl')), ledgerLockName(path.join(folder, 'new.jsonl')), '文件还不存在时同样解析上级目录');
+  assert.notEqual(ledgerLockName(real), ledgerLockName(path.join(folder, 'other.jsonl')));
+  const config = metricsConfig(root);
+  assert.throws(() => withLock(root, ledgerLockName(real), () => recordTests({ root, config, patterns: [], exitCode: 0, out: viaAlias })), /被占用/);
+});
+
+test('F3 readReports 读的就是检查过的那个文件：检查之后、打开之前报告目录被换成指向仓库外的链接，不读仓库外的内容', async () => {
+  const { readReports } = await lib();
+  const root = repoWithTests();
+  fs.mkdirSync(path.join(root, 'reports'), { recursive: true });
+  write(root, 'reports/a.xml', junit(tc('tests/a.test.mjs')));
+  const outside = junitDir({ 'a.xml': '<!-- OUTSIDE-MARKER --><testsuites/>' });
+  const realOpen = fs.openSync;
+  const realRead = fs.readFileSync;
+  let swapped = false;
+  const swap = (p) => {
+    if (swapped || typeof p !== 'string' || !p.endsWith('a.xml')) return;
+    swapped = true;
+    fs.renameSync(path.join(root, 'reports'), path.join(root, 'reports-old'));
+    fs.symlinkSync(outside, path.join(root, 'reports'), 'junction');
+  };
+  let out;
+  fs.openSync = (p, ...rest) => { swap(p); return realOpen(p, ...rest); };
+  fs.readFileSync = (p, ...rest) => { swap(p); return realRead(p, ...rest); };
+  try { out = readReports(root, ['reports/*.xml'], -Infinity, { confine: true }); } finally { fs.openSync = realOpen; fs.readFileSync = realRead; }
+  assert.ok(swapped, '测试确实在检查与打开之间换了路径');
+  assert.ok(!out.some((r) => String(r.text ?? '').includes('OUTSIDE-MARKER')), JSON.stringify(out));
+});
+
+test('F4 单个报告读元数据出错不放弃整批：出错的那份单列为读不出，正常的照常读', async () => {
+  const { readReports, buildEntries } = await lib();
+  const root = repoWithTests();
+  fs.mkdirSync(path.join(root, 'reports'), { recursive: true });
+  write(root, 'reports/ok.xml', junit(tc('tests/a.test.mjs')));
+  const out = readReports(root, ['reports/ok.xml', 'reports/bad\0name.xml'], -Infinity, { confine: true });
+  assert.ok(out.some((r) => r.path.endsWith('ok.xml') && r.text), JSON.stringify(out));
+  const bad = out.find((r) => r.path.includes('bad'));
+  assert.ok(bad?.error, '出错的候选单列为 { path, error }：' + JSON.stringify(out));
+  const entries = buildEntries({ ...BASE_ARGS, root, reports: out });
+  assert.deepEqual(entries.filter((e) => e.file !== null).map((e) => e.file), ['tests/a.test.mjs']);
+  assert.ok(entries.some((e) => e.file === null && /读不出/.test(e.note)));
+});
+
+test('F5 record --commit 接受 40 位和 64 位提交号，其他长度和非十六进制拒绝', () => {
+  const root = repoWithTests();
+  const out = path.join(tmpDir('ekit-f5-'), 'l.jsonl');
+  const sha64 = 'e'.repeat(64);
+  const ok = cli(root, ['record', '--exit-code', '0', '--commit', sha64, '--out', out]);
+  assert.equal(ok.status, 0, ok.stderr + ok.stdout);
+  assert.equal(readJsonl(out)[0].commit, sha64);
+  for (const bad of ['e'.repeat(41), 'e'.repeat(63), 'g'.repeat(40)]) {
+    const r = cli(root, ['record', '--exit-code', '0', '--commit', bad, '--out', out]);
+    assert.equal(r.status, 1, bad);
+    assert.match(r.stderr, /--commit/);
+  }
+});
+
+test('F6 pytest 类方法用例（classname 含测试类名、没有 file 属性）归到模块文件，不落入未知文件', async () => {
+  const { parseJUnit } = await lib();
+  const root = repoWithTests();
+  const r = parseJUnit(pytestXml('tests.test_a.TestA'), { root });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(r.files.map((f) => f.file), ['tests/test_a.py']);
+  assert.deepEqual(parseJUnit(pytestXml('tests.test_missing.TestA'), { root }).files.map((f) => f.file), ['（未知文件）']);
+});
+
+// ---------- 0.11.0 复审问题的回归：第 1 轮复审 ----------
+
+test('F13 readReports 打开之后、核对之前报告目录被换成指向仓库外的链接：不读仓库外的内容', async () => {
+  const { readReports } = await lib();
+  const root = repoWithTests();
+  fs.mkdirSync(path.join(root, 'reports'), { recursive: true });
+  write(root, 'reports/a.xml', junit(tc('tests/a.test.mjs')));
+  const outside = junitDir({ 'a.xml': '<!-- OUTSIDE-MARKER --><testsuites/>' });
+  const realFstat = fs.fstatSync;
+  let swapped = false;
+  // 打开的是仓库里的报告；第一次对描述符取状态时把目录换成链接，再让核对去看换过之后的路径
+  fs.fstatSync = (fd, ...rest) => {
+    const stat = realFstat(fd, ...rest);
+    if (!swapped) {
+      swapped = true;
+      fs.renameSync(path.join(root, 'reports'), path.join(root, 'reports-old'));
+      fs.symlinkSync(outside, path.join(root, 'reports'), 'junction');
+    }
+    return stat;
+  };
+  let out;
+  try { out = readReports(root, ['reports/*.xml'], -Infinity, { confine: true }); } finally { fs.fstatSync = realFstat; }
+  assert.ok(swapped);
+  assert.ok(!out.some((r) => String(r.text ?? '').includes('OUTSIDE-MARKER')), JSON.stringify(out));
+});
+
+test('F14 ledgerLockName：文件本身是指向尚不存在目标的符号链接时，锁名按链接的目标算', async (t) => {
+  const { ledgerLockName } = await lib();
+  const dir = tmpDir('ekit-f14-');
+  const real = path.join(dir, 'target.jsonl');
+  const link = path.join(dir, 'alias.jsonl');
+  try {
+    fs.symlinkSync(real, link, 'file');
+  } catch (error) {
+    t.skip(`此平台建不了符号链接：${error.code}`);
+    return;
+  }
+  assert.equal(fs.existsSync(real), false);
+  assert.equal(ledgerLockName(link), ledgerLockName(real));
+});
+
+test('F15 pytest 类名只按“整串”或“去掉末尾类名段”两种写法找模块：真实模块不存在时，不因较短的前缀恰好是别的 Python 文件而记到它头上', async () => {
+  const { parseJUnit } = await lib();
+  const root = repoWithTests();
+  write(root, 'tests.py', '# 与模块无关的同名前缀文件\n');
+  commitAll(root, 'prefix file');
+  assert.deepEqual(parseJUnit(pytestXml('tests.test_missing.TestA'), { root }).files.map((f) => f.file), ['（未知文件）']);
+  assert.deepEqual(parseJUnit(pytestXml('tests.test_a.TestA.TestInner'), { root }).files.map((f) => f.file), ['tests/test_a.py'], '嵌套类也能去掉');
+});
+
+test('F16 readReports 候选在检查后变成没有写入端的管道：不阻塞，同批正常报告照常返回', { skip: process.platform === 'win32' && '没有 FIFO' }, () => {
+  const root = repoWithTests();
+  fs.mkdirSync(path.join(root, 'reports'), { recursive: true });
+  write(root, 'reports/a.xml', junit(tc('tests/a.test.mjs')));
+  write(root, 'reports/b.xml', junit(tc('tests/b.test.mjs')));
+  const mod = new URL('../gate/test-ledger.mjs', import.meta.url).href;
+  const script = path.join(tmpDir('ekit-f16-'), 'fifo.mjs');
+  fs.writeFileSync(script, [
+    "import fs from 'node:fs';",
+    "import { spawnSync } from 'node:child_process';",
+    'import { readReports } from ' + JSON.stringify(mod) + ';',
+    'const open = fs.openSync;',
+    'let swapped = false;',
+    "fs.openSync = (p, ...rest) => {",
+    "  if (!swapped && String(p).endsWith('a.xml')) {",
+    '    fs.rmSync(p);',
+    "    const made = spawnSync('mkfifo', [p]);",
+    "    if (made.status !== 0 || !fs.statSync(p).isFIFO()) { console.log(JSON.stringify({ error: 'mkfifo 没有创建出管道' })); process.exit(2); }",
+    '    swapped = true;',
+    '  }',
+    '  return open(p, ...rest);',
+    '};',
+    "const out = readReports(process.argv[2], ['reports/*.xml'], -Infinity, { confine: true });",
+    'console.log(JSON.stringify({ swapped, files: out.filter((r) => r.text).map((r) => r.path) }));',
+  ].join('\n'));
+  const r = spawnSync(process.execPath, [script, root], { encoding: 'utf8', timeout: 20000 });
+  assert.equal(r.status, 0, `卡住或出错：${r.error?.message ?? r.stderr}`);
+  const got = JSON.parse(r.stdout);
+  assert.ok(got.swapped);
+  assert.deepEqual(got.files.map((p) => path.basename(p)), ['b.xml']);
+});
+
+// ---------- 0.11.0 复审问题的回归：第 2 轮复审 ----------
+
+test('F19 配置来源的报告路径在词法上越出仓库（../ 开头）：不探测也不读，同批仓库内的报告照常返回', async () => {
+  const { readReports } = await lib();
+  const root = repoWithTests();
+  fs.mkdirSync(path.join(root, 'reports'), { recursive: true });
+  write(root, 'reports/a.xml', junit(tc('tests/a.test.mjs')));
+  const outside = junitDir({ 'o.xml': '<!-- OUTSIDE-MARKER --><testsuites/>' });
+  const escaping = slash(path.relative(root, path.join(outside, 'o.xml')));
+  assert.ok(escaping.startsWith('..'), escaping);
+  const out = readReports(root, [escaping, 'reports/a.xml'], -Infinity, { confine: true });
+  assert.deepEqual(out.map((r) => path.basename(r.path)), ['a.xml'], JSON.stringify(out));
+  assert.ok(!out.some((r) => String(r.text ?? '').includes('OUTSIDE-MARKER')));
+  const explicit = readReports(root, [path.join(outside, 'o.xml')], -Infinity, { confine: false });
+  assert.ok(explicit[0]?.text.includes('OUTSIDE-MARKER'), '显式 --junit 照旧可读仓库外');
+});
+
+test('F20 ledgerLockName：目录别名下指向尚不存在目标的相对链接，按别名解析之后的目录起算', async (t) => {
+  const { ledgerLockName } = await lib();
+  const dir = tmpDir('ekit-f20-');
+  const sub = path.join(dir, 'real', 'sub');
+  fs.mkdirSync(sub, { recursive: true });
+  const alias = path.join(dir, 'alias');
+  fs.symlinkSync(sub, alias, 'junction');
+  const link = path.join(alias, 'link.jsonl');
+  try {
+    fs.symlinkSync(path.join('..', 'target.jsonl'), link, 'file');
+  } catch (error) {
+    t.skip(`此平台建不了符号链接：${error.code}`);
+    return;
+  }
+  assert.equal(ledgerLockName(link), ledgerLockName(path.join(dir, 'real', 'target.jsonl')));
+});
+
+test('F21 报告基线：读不出基线时 collectReports 不猜归属，降级为读不出的记录；原地改写并还原修改时间的报告仍被认作改过', async () => {
+  const { snapshotReports, collectReports, readReports, buildEntries } = await lib();
+  const root = repoWithTests();
+  const degraded = collectReports(root, { testReports: ['reports/*.xml'] }, null);
+  assert.equal(degraded.length, 1);
+  assert.ok(degraded[0].error);
+  assert.ok(buildEntries({ ...BASE_ARGS, root, exitCode: 1, reports: degraded }).every((e) => e.file === null), '台账记命令级');
+  fs.mkdirSync(path.join(root, 'reports'), { recursive: true });
+  const report = path.join(root, 'reports', 'a.xml');
+  const xml = junit(tc('tests/a.test.mjs'));
+  fs.writeFileSync(report, xml);
+  // 修改时间先定成可无损往返的整秒，再取基线：后面还原时才能确保 mtimeNs 完全相同
+  fs.utimesSync(report, 1700000000, 1700000000);
+  const marks = snapshotReports(root, ['reports/*.xml']);
+  assert.equal(readReports(root, ['reports/*.xml'], -Infinity, { confine: true, before: marks }).length, 0, '没改过的不收');
+  const old = fs.statSync(report, { bigint: true });
+  await new Promise((r) => setTimeout(r, 30));
+  fs.writeFileSync(report, xml.replace('t"', 'u"'));
+  fs.utimesSync(report, 1700000000, 1700000000);
+  const now = fs.statSync(report, { bigint: true });
+  assert.deepEqual([now.mtimeNs, now.size, now.ino], [old.mtimeNs, old.size, old.ino], '修改时间、大小、编号都与基线相同');
+  assert.notEqual(now.ctimeNs, old.ctimeNs, '状态变更时间变了');
+  assert.equal(readReports(root, ['reports/*.xml'], -Infinity, { confine: true, before: marks }).length, 1, '同大小、同修改时间的原地改写也被认出');
+});
+
+test('F22 pytest 模块段首字母大写：只剥 Test 开头的类名段，别的大写段不被当成类名裁掉', async () => {
+  const { parseJUnit } = await lib();
+  const root = repoWithTests();
+  write(root, 'tests.py', '# 无关的同名前缀文件\n');
+  commitAll(root, 'prefix');
+  assert.deepEqual(parseJUnit(pytestXml('tests.Support.Helper'), { root }).files.map((f) => f.file), ['（未知文件）']);
+  assert.deepEqual(parseJUnit(pytestXml('tests.Support.TestA'), { root }).files.map((f) => f.file), ['（未知文件）'], 'tests/Support.py 不存在就不再往前截到 tests.py');
+  // 模块段本身以 Test 开头：从最长的模块路径起逐个边界验证，真实模块优先于更短的无关前缀
+  write(root, 'tests/TestSupport.py', '# 真实模块\n');
+  commitAll(root, 'module named like a class');
+  assert.deepEqual(parseJUnit(pytestXml('tests.TestSupport.TestA'), { root }).files.map((f) => f.file), ['tests/TestSupport.py']);
+});
+
+test('F24 报告快照与采集共用越界边界：词法越界的候选不探测；单个候选读状态出错只单列它，同批合法报告仍归属', async () => {
+  const { snapshotConfiguredReports, collectReports, buildEntries } = await lib();
+  const root = repoWithTests();
+  fs.mkdirSync(path.join(root, 'reports'), { recursive: true });
+  const outside = junitDir({ 'o.xml': '<testsuites/>' });
+  const escaping = slash(path.relative(root, path.join(outside, 'o.xml')));
+  const config = { testReports: [escaping, 'reports/bad' + String.fromCharCode(0) + '.xml', 'reports/*.xml'] };
+  const realStat = fs.statSync;
+  const probed = [];
+  fs.statSync = (p, ...rest) => { probed.push(String(p)); return realStat(p, ...rest); };
+  let before;
+  try { before = snapshotConfiguredReports(root, config); } finally { fs.statSync = realStat; }
+  assert.ok(!probed.some((p) => p.includes('o.xml')), '越界候选不探测：' + probed.join('|'));
+  write(root, 'reports/a.xml', junit(tc('tests/a.test.mjs')));
+  const reports = collectReports(root, config, before);
+  assert.ok(reports.some((r) => r.path.endsWith('a.xml') && r.text), JSON.stringify(reports));
+  const unknown = reports.find((r) => r.path.includes('bad'));
+  assert.ok(unknown?.error, '读不出基线的那一个单列：' + JSON.stringify(reports));
+  const entries = buildEntries({ ...BASE_ARGS, root, reports });
+  assert.deepEqual(entries.filter((e) => e.file !== null).map((e) => e.file), ['tests/a.test.mjs'], '合法报告仍是文件级');
+});
+
+// ---------- 0.11.0 复审问题的回归：一致性审 ----------
+
+test('F25 目录名以两个点开头（..reports）是合法的仓库内路径：不被当成越界；真正的 ../ 仍被排除', async () => {
+  const { readReports, snapshotReports } = await lib();
+  const root = repoWithTests();
+  fs.mkdirSync(path.join(root, '..reports'), { recursive: true });
+  write(root, '..reports/a.xml', junit(tc('tests/a.test.mjs')));
+  const marks = snapshotReports(root, ['..reports/a.xml'], { confine: true });
+  assert.equal(marks.size, 1, '快照认它在仓库内');
+  const out = readReports(root, ['..reports/a.xml'], -Infinity, { confine: true });
+  assert.deepEqual(out.map((r) => path.basename(r.path)), ['a.xml'], JSON.stringify(out));
+});
+
+test('F26 配置来源的 glob 在词法上越出仓库（../ 或绝对路径）：不交给 glob 枚举；显式 --junit（不限范围）照旧枚举', async () => {
+  const { readReports, snapshotReports } = await lib();
+  const root = repoWithTests();
+  fs.mkdirSync(path.join(root, 'reports'), { recursive: true });
+  write(root, 'reports/a.xml', junit(tc('tests/a.test.mjs')));
+  const outside = junitDir({ 'o.xml': '<testsuites/>' });
+  const patterns = ['../*/o.xml', slash(outside) + '/*.xml', 'reports/*.xml'];
+  const realGlob = fs.globSync;
+  const seen = [];
+  fs.globSync = (pattern, ...rest) => { seen.push(String(pattern)); return realGlob(pattern, ...rest); };
+  let out;
+  try {
+    snapshotReports(root, patterns, { confine: true });
+    out = readReports(root, patterns, -Infinity, { confine: true });
+  } finally { fs.globSync = realGlob; }
+  assert.ok(seen.length > 0 && seen.every((p) => p === 'reports/*.xml'), '只有仓库内的模式被枚举：' + seen.join('|'));
+  assert.deepEqual(out.map((r) => path.basename(r.path)), ['a.xml']);
+  const explicit = readReports(root, [slash(outside) + '/*.xml'], -Infinity, { confine: false });
+  assert.equal(explicit.length, 1, '显式 --junit 照旧枚举仓库外');
+});
+
+test('F27 台账锁名：POSIX 上目录链接后接 .. 回到链接目标的上级，按文件系统次序解析（Windows 按文字折叠，另行用例覆盖）', { skip: process.platform === 'win32' && 'Windows 按文字折叠 ..' }, async () => {
+  const { ledgerLockName } = await lib();
+  const dir = tmpDir('ekit-f27-');
+  const sub = path.join(dir, 'real', 'sub');
+  fs.mkdirSync(sub, { recursive: true });
+  fs.symlinkSync(sub, path.join(dir, 'alias'), 'dir');
+  // 用字符串拼接：path.join 会按文字折叠掉 ..
+  const viaAlias = dir + '/alias/../x.jsonl';
+  assert.equal(ledgerLockName(viaAlias), ledgerLockName(path.join(dir, 'real', 'x.jsonl')));
+  assert.notEqual(ledgerLockName(viaAlias), ledgerLockName(path.join(dir, 'x.jsonl')), '不是按文字折叠成 dir/x.jsonl');
+  // 悬空链接的目标字符串里含“目录链接 + ..”
+  fs.symlinkSync('alias/../y.jsonl', path.join(dir, 'link.jsonl'), 'file');
+  assert.equal(ledgerLockName(path.join(dir, 'link.jsonl')), ledgerLockName(path.join(dir, 'real', 'y.jsonl')));
+});

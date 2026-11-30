@@ -92,8 +92,24 @@ function computeRounds({ history, limit, closure, required }) {
     if (entry.verdict === 'fail' && !firstFail.has(entry.headSha)) firstFail.set(entry.headSha, i);
   }
   const failHeads = [...firstFail.keys()];
+  // 第 N 轮的收齐位置只取决于该提交上的登记，先算出来：它之后的登记属于最后一轮，不能回头改写更早各轮的证据
+  const lastHead = failHeads[limit - 1];
+  let collectedAt = -1;
+  if (lastHead) {
+    const start = firstFail.get(lastHead);
+    // 收齐位置以第 N 轮提交首次不通过为下界（之前在该提交上的登记照算进收齐）
+    const seen = new Set(history.slice(0, start).filter((e) => e.headSha === lastHead).map((e) => e.kind));
+    for (let i = start; i < history.length && collectedAt < 0; i++) {
+      if (history[i].headSha === lastHead) seen.add(history[i].kind);
+      if (required.every((k) => seen.has(k))) collectedAt = i;
+    }
+  }
   const rounds = [];
-  for (const head of failHeads.slice(0, limit)) rounds.push(summarize(head, rounds.length + 1, byHead.get(head), required, rounds.at(-1)));
+  for (const head of failHeads.slice(0, limit)) {
+    // 第 1 到 N-1 轮只用第 N 轮收齐之前的登记；最后一轮可以绑定到这些提交，它的登记不算进这些轮次
+    const own = head === lastHead || collectedAt < 0 ? byHead.get(head) : byHead.get(head).filter((e) => history.indexOf(e) <= collectedAt);
+    rounds.push(summarize(head, rounds.length + 1, own, required, rounds.at(-1)));
+  }
   const lastAllowed = rounds[limit - 1];
   let finalHead = null;
   let finalKinds = [];
@@ -101,14 +117,6 @@ function computeRounds({ history, limit, closure, required }) {
   // 超出允许轮次的不通过：默认是第 N 轮之后的全部；开放最后一轮时只算第 N 轮收齐之后的（与最后一轮同一个时间截点）
   let extraFrom = 0;
   if (lastAllowed?.collected && lastAllowed.high && !lastAllowed.unresolvable && !lastAllowed.systemic) {
-    // 收齐位置以第 N 轮提交首次不通过为下界（之前在该提交上的登记照算进收齐）
-    const start = firstFail.get(lastAllowed.head);
-    const seen = new Set(history.slice(0, start).filter((e) => e.headSha === lastAllowed.head).map((e) => e.kind));
-    let collectedAt = -1;
-    for (let i = start; i < history.length && collectedAt < 0; i++) {
-      if (history[i].headSha === lastAllowed.head) seen.add(history[i].kind);
-      if (required.every((k) => seen.has(k))) collectedAt = i;
-    }
     extraFrom = collectedAt + 1;
     const after = history.slice(extraFrom);
     finalHead = after.find((e) => e.headSha !== lastAllowed.head && counted(e))?.headSha ?? null;
@@ -209,7 +217,9 @@ export function expectedRiskEntries({ pr, round, failHead, failures }) {
 }
 
 const exactKeys = (v, list) => Object.keys(v).length === list.length && list.every((k) => Object.hasOwn(v, k));
-const validRound = (v) => Number.isInteger(v.round) && v.round >= 1 && Array.isArray(v.fixedIn) && v.fixedIn.every(isRepoPath) && new Set(v.fixedIn).size === v.fixedIn.length;
+const legacyRound = (v) => Number.isInteger(v.round) && v.round >= 1 && Array.isArray(v.fixedIn) && v.fixedIn.every(isRepoPath);
+// 新格式额外要求 fixedIn 无重复；0.10.0 的旧行当时不查重复，仍要认出来（历史原文的提醒靠它）
+const validRound = (v) => legacyRound(v) && new Set(v.fixedIn).size === v.fixedIn.length;
 
 /**
  * 显示用的路径：控制字符、格式字符、行分隔符和段落分隔符（如 U+2028、U+2029）及反斜杠转义成 \t、\n、\u2028 这样的可见写法，
@@ -231,7 +241,7 @@ export function parseRiskRegister(text) {
       const v = JSON.parse(line);
       if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error('须为 JSON 对象');
       if (exactKeys(v, legacyKeys)) {
-        if (!legacyText.every((k) => typeof v[k] === 'string') || !validRound(v)) throw new Error('字段类型、轮次或实际改在的路径不合法');
+        if (!legacyText.every((k) => typeof v[k] === 'string') || !legacyRound(v)) throw new Error('字段类型、轮次或实际改在的路径不合法');
         entries.push({ ...v, legacy: true });
         continue;
       }
@@ -302,7 +312,7 @@ export function closureProblems(facts) {
       continue;
     }
     const [actual] = matches;
-    // 申报的修复路径和摘要只认本机登记（risks 在 PR 锁内留下、PR 改不到的那份；保留最近两代，见 review.mjs 的 saveDeclaredFixedIn）：
+    // 申报的修复路径和摘要只认本机登记（risks 在 PR 锁内留下、PR 改不到的那份；保留同一失败提交与轮次下的各代，见 review.mjs 的 saveDeclaredFixedIn）：
     // 提交里的条目须与其中一代完全对上（同一条发现、实际改在的集合相同、摘要指纹相同）
     const sameSet = (a, b) => { const x = new Set(a); const y = new Set(b); return x.size === a.length && y.size === b.length && x.size === y.size && [...x].every((f) => y.has(f)); };
     const raw = facts.declaredFixedIn?.get(riskKey(e));
