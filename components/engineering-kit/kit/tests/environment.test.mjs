@@ -414,3 +414,27 @@ test('推荐：公开仓库不推荐也不允许自托管；自托管须用 hasS
   assert.ok(recommend(LAPTOP, { hasServer: true, ciFallback: 'github-hosted' }).conflicts.length > 0);
   assert.throws(() => resolveEnvironment(tmpRepo(), { recommended: false, choices: { ciRunner: 'self-hosted', hasServer: true, publicRepo: true, fullTests: 'local' } }, LAPTOP), /公开/);
 });
+
+import { mainSkipWorkflowTests, workflowBlock } from './helpers.mjs';
+
+mainSkipWorkflowTests({
+  test, assert, label: '生成的 ci.yml', workflow: () => renderCiWorkflow(WF),
+  command: 'node scripts/engineering/gate/main-skip.mjs --sha "$SHA" --repo "$REPO" --require ci-gate',
+  tolerateMissing: true,
+});
+
+test('B10：生成的 changes 作业输出 skip 的 reason', () => {
+  const changes = workflowBlock(renderCiWorkflow(WF), 2, 'changes');
+  assert.match(workflowBlock(changes, 4, 'outputs'), /^\s*reason:\s*\$\{\{\s*steps\.skip\.outputs\.reason\s*\}\}\s*$/m);
+});
+
+test('B10：生成的 ci-gate 用跳过依据或免审文档文案解释结果', () => {
+  const gate = workflowBlock(renderCiWorkflow(WF), 2, 'ci-gate');
+  const source = /\$\{\{\s*needs\.changes\.outputs\.reason\s*\}\}/;
+  assert.match(gate, source);
+  const envName = gate.match(/^\s*([A-Za-z_]\w*):\s*\$\{\{\s*needs\.changes\.outputs\.reason\s*\}\}/m)?.[1];
+  const message = gate.split('\n').find((line) => line.includes('测试已跳过：'));
+  assert.ok(message, 'ci-gate 须打印跳过依据');
+  assert.ok(source.test(message) || (envName && new RegExp(`\\$\\{?${envName}\\b`).test(message)), message);
+  assert.match(gate, /只改免审文档：测试已跳过/);
+});
