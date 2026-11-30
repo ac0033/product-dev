@@ -17,6 +17,7 @@ const merged = `${commitPath}/${sha}`;
 const reviewed = `${commitPath}/${head}`;
 const pulls = `${merged}/pulls`;
 const runs = `${reviewed}/check-runs?per_page=100`;
+const statusPath = `${reviewed}/status`;
 const pr = { number: 42, merged_at: '2026-11-29T12:00:00Z', base: { ref: 'main' }, merge_commit_sha: sha, head: { sha: head } };
 const check = (name, conclusion = 'success', status = 'completed') => ({ name, status, conclusion });
 const checks = (...items) => items.map((item) => JSON.stringify(item)).join('\n');
@@ -26,6 +27,7 @@ function responses(overrides = {}) {
   return {
     [pulls]: JSON.stringify([pr]), [merged]: commit(tree), [reviewed]: commit(tree),
     [runs]: checks(check('linux'), check('windows', 'skipped'), check('metrics', 'neutral')),
+    [statusPath]: JSON.stringify([{ statuses: [] }]),
     ...overrides,
   };
 }
@@ -196,4 +198,32 @@ test('B10：CLI 参数缺少 sha 时退出非零', () => {
   const result = cli(['--repo', repo], {});
   assert.notEqual(result.status, null);
   assert.notEqual(result.status, 0);
+});
+
+test('C-M1：提交状态跨页失败、等待或出错时照常全量', async () => {
+  for (const state of ['failure', 'pending', 'error']) {
+    const pages = [{ statuses: [{ context: 'first', state: 'success' }] }, { statuses: [{ context: 'external', state }] }];
+    const calls = [];
+    const result = await decide({ [statusPath]: JSON.stringify(pages) }, [], calls);
+    assert.equal(result.skip, false);
+    assert.ok(result.reason.includes('external') && result.reason.includes(state), result.reason);
+    assert.ok(calls.some((args) => args.includes(statusPath) && args.includes('--paginate')));
+  }
+});
+
+test('C-M1：提交状态查询失败或缺少状态列表时照常全量', async () => {
+  for (const reply of [failure, '{}', '[]']) {
+    const result = await decide({ [statusPath]: reply });
+    assert.equal(result.skip, false);
+    singleLine(result.reason);
+  }
+});
+
+test('C-M1：无提交状态及全部成功时分别报告两类证据数量', async () => {
+  for (const statuses of [[], [{ state: 'success', context: 'external' }]]) {
+    const result = await decide({ [statusPath]: JSON.stringify([{ statuses }]) });
+    assert.equal(result.skip, true, result.reason);
+    assert.match(result.reason, /3 项 CheckRun/);
+    assert.ok(result.reason.includes(statuses.length + ' 项提交状态'), result.reason);
+  }
 });

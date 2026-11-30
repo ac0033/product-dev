@@ -1,4 +1,4 @@
-// main 推送复用已合并 PR 的 CI：同时核对合并提交、Git 树和 PR 最终提交上的全部检查。
+// main 推送复用已合并 PR 的 CI：同时核对合并提交、Git 树和 PR 最终提交上的 CheckRun 与提交状态。
 // 证据缺失或 GitHub 查询失败时返回照常运行全量测试的依据，无需项目配置。
 import { appendFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
@@ -45,7 +45,17 @@ export function decideMainSkip({ sha, repo, require: required = [], gh = default
     }
     const missing = required.filter((name) => !passed.has(name));
     if (missing.length) return result(false, `必需检查缺少成功或跳过记录：${missing.join('、')}`);
-    return result(true, `main 提交 ${sha} 与 PR #${pr} 最终提交 ${headSha} 的树相同（${mainTree}），全部 ${checks.length} 项 CI 检查已核对通过`);
+    const response = JSON.parse(api(`${commits}/${headSha}/status`, '--paginate', '--slurp'));
+    const statusPages = Array.isArray(response) ? response : [response];
+    if (!statusPages.length || statusPages.some((page) => !Array.isArray(page?.statuses))) {
+      return result(false, '提交状态响应缺少 statuses 列表');
+    }
+    const statuses = statusPages.flatMap((page) => page.statuses);
+    const evidence = `已核对 ${checks.length} 项 CheckRun 和 ${statuses.length} 项提交状态`;
+    for (const status of statuses) {
+      if (status?.state !== 'success') return result(false, `${evidence}，提交状态 ${status?.context ?? '（未知名称）'} 为 ${status?.state ?? '缺失'}`);
+    }
+    return result(true, `main 提交 ${sha} 与 PR #${pr} 最终提交 ${headSha} 的树相同（${mainTree}），CI 通过，${evidence}`);
   } catch (error) {
     return result(false, `查询或解析 GitHub CI 依据失败：${error?.message ?? error}`);
   }

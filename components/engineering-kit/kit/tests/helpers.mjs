@@ -234,7 +234,7 @@ export function ciPrRepo(config = {}) {
 export const greenCheck = { __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' };
 export const pendingCheck = { ...greenCheck, status: 'IN_PROGRESS', conclusion: '' };
 export function ciView(head, checks = [greenCheck], extra = {}) {
-  return { headRefOid: head, state: 'OPEN', isDraft: false, statusCheckRollup: checks, files: [{ path: 'src/feature.ts', additions: 2, deletions: 0 }], ...extra };
+  return { headRefOid: head, baseRefName: 'main', state: 'OPEN', isDraft: false, statusCheckRollup: checks, files: [{ path: 'src/feature.ts', additions: 2, deletions: 0 }], ...extra };
 }
 
 /** gh 的协议边界：只接受明确提供的子命令，保留原始参数供断言。 */
@@ -245,6 +245,7 @@ export function ciGh(view, handlers = {}) {
     if (args[0] === 'pr' && args[1] === 'view') {
       return { status: 0, stdout: JSON.stringify(typeof view === 'function' ? view(args) : view), stderr: '' };
     }
+    if (args[0] === 'api' && handlers.api) return handlers.api(args);
     if (args[0] === 'pr' && handlers[args[1]]) return handlers[args[1]](args);
     throw new Error('意外的 gh 调用：' + args.join(' '));
   };

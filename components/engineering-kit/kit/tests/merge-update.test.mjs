@@ -83,8 +83,8 @@ test('B7：合并草稿提示 gh pr ready，省略空 CI 的重复报错', () =>
 });
 
 /** 预先建好主干和 PR 可能前进的真实提交，单独移动 bare 仓库引用模拟服务器。 */
-async function remoteRepo(rounds, conflict) {
-  const { root, head } = ciPrRepo({ base: 'origin/main' });
+async function remoteRepo(rounds, conflict, retireCheck = false) {
+  const { root, head } = ciPrRepo({ base: 'origin/main', ...(retireCheck && { requiredChecks: ['unit'] }) });
   const remote = tmpDir('ekit-bare-');
   git(remote, ['init', '--bare', '-q', '-b', 'main']);
   git(root, ['remote', 'add', 'origin', remote]);
@@ -96,6 +96,11 @@ async function remoteRepo(rounds, conflict) {
   git(root, ['branch', 'future-pr', 'feat']);
   for (let n = 1; n <= rounds; n++) {
     git(root, ['switch', 'future-base']);
+    if (retireCheck && n === 1) {
+      const config = JSON.parse(fs.readFileSync(path.join(root, 'engineering.config.json'), 'utf8'));
+      config.requiredChecks = ['new-unit'];
+      write(root, 'engineering.config.json', JSON.stringify(config, null, 2));
+    }
     write(root, conflict ? 'src/dedup.ts' : 'upstream-' + n, '主干版本 ' + n);
     commitAll(root, '主干前进 ' + n);
     bases.push(revision(root, 'HEAD'));
@@ -125,9 +130,9 @@ test('B6：真实 CLI 只带 update 也会在队列锁内等 CI 再合并', asyn
   assert.deepEqual(heldLocks(root), []);
 });
 
-async function exercise({ rounds = 1, startsBehind = true, advanceDuringCi = false, updateError = false, unchanged = false, conflict = false, ciFailure } = {}) {
+async function exercise({ rounds = 1, startsBehind = true, advanceDuringCi = false, updateError = false, unchanged = false, conflict = false, ciFailure, retireCheck = false } = {}) {
   assert.equal(typeof gate.mergeWithUpdate, 'function', '规格 1.7 应导出 mergeWithUpdate');
-  const { root, remote, bases, heads } = await remoteRepo(rounds, conflict);
+  const { root, remote, bases, heads } = await remoteRepo(rounds, conflict, retireCheck);
   let baseNumber = startsBehind ? 1 : 0;
   let headNumber = 0;
   const moveBase = () => git(remote, ['update-ref', 'refs/heads/main', bases[baseNumber]]);
@@ -151,10 +156,11 @@ async function exercise({ rounds = 1, startsBehind = true, advanceDuringCi = fal
       if (ciFailure === 'timeout') checks = [pendingCheck];
       if (ciFailure === 'head-changed') reportedHead = 'd'.repeat(40);
     }
+    if (retireCheck && headNumber > 0) checks = checks.map((check) => ({ ...check, name: 'new-unit' }));
     return ciView(reportedHead, checks, { mergeable: conflict && headNumber ? 'CONFLICTING' : 'MERGEABLE',
       mergeStateStatus: conflict && headNumber ? 'DIRTY' : 'CLEAN' });
   }, {
-    'update-branch': (args) => {
+    api: (args) => {
       updates.push({ args, locks: heldLocks(root) });
       if (updateError) return { status: 1, stdout: '', stderr: 'fixture: merge conflict' };
       if (unchanged) return success;
@@ -200,7 +206,7 @@ test('B6：落后时更新、等待并沿用旧记录，合并命令绑定新提
   assert.match(notes, /沿用/);
   assert.ok(notes.includes(r.heads[1].slice(0, 12)), notes);
   assert.equal(r.updates.length, 1, JSON.stringify(r.result));
-  assert.ok(r.updates[0].args.includes('7') && !r.updates[0].args.includes('--rebase'));
+  assert.deepEqual(r.updates[0].args, ['api', '--method', 'PUT', 'repos/{owner}/{repo}/pulls/7/update-branch', '-f', 'expected_head_sha=' + r.heads[0]]);
   assert.deepEqual(r.updates[0].locks, ['merge-queue']);
   assert.deepEqual(r.pendingHeads, [{ head: r.heads[1], locks: ['merge-queue'] }]);
   assert.ok(r.locksDuringSleep.length > 0, '实际经过 CI 等待');
@@ -295,4 +301,42 @@ test('B6：另一 PR 持有队列锁时排队到短上限，退出 1 且不动�
     assert.deepEqual(heldLocks(root), ['merge-queue']);
   }, 'PR 合并队列锁');
   assert.deepEqual(heldLocks(root), []);
+});
+
+test('C-M2：队列入口与更新前均拒绝指向发布分支的 PR', async () => {
+  const { root, remote, bases, head } = await remoteRepo(1);
+  for (const retargeted of [false, true]) {
+    if (retargeted) git(remote, ['update-ref', 'refs/heads/main', bases[1]]);
+    let reads = 0;
+    const gh = ciGh(() => ciView(head, [greenCheck], { baseRefName: retargeted && reads++ === 0 ? 'main' : 'release/v1' }));
+    const result = gate.mergeWithUpdate({ root, pr: '7', gh });
+    assert.equal(result.ok, false);
+    assert.match(result.problems.join(' '), /目标分支.*release\/v1.*基准分支.*main.*不一致/);
+    assert.ok(gh.calls.every((args) => args[0] === 'pr' && args[1] === 'view'));
+  }
+});
+
+test('C-M3：第二轮等待和合并均采用刚抓取的主干检查名', async () => {
+  const r = await exercise({ startsBehind: false, advanceDuringCi: true, retireCheck: true });
+  assert.equal(r.result.ok, true, r.result.problems.join(' '));
+  assert.deepEqual(r.pendingHeads.map((p) => p.head), r.heads);
+  assert.deepEqual(r.result.ci.passed.map((p) => p.name), ['new-unit']);
+});
+
+test('C-M4：读取后出现新推送，更新请求保留远端的新头', async () => {
+  const { root, remote, bases, heads } = await remoteRepo(1);
+  git(remote, ['update-ref', 'refs/heads/main', bases[1]]);
+  let requests = 0;
+  const gh = ciGh(ciView(heads[0]), { api(args) {
+    requests++;
+    git(remote, ['update-ref', 'refs/pull/7/head', heads[1], heads[0]]);
+    assert.ok(args.includes('expected_head_sha=' + heads[0]));
+    return { status: 1, stderr: 'gh: Expected head sha did not match current head ref. (HTTP 422)' };
+  } });
+  const result = gate.mergeWithUpdate({ root, pr: '7', gh });
+  assert.equal(result.ok, false);
+  assert.match(result.problems.join(' '), /PR 在读取与更新之间有新推送，停止/);
+  assert.equal(requests, 1);
+  assert.equal(revision(remote, 'refs/pull/7/head'), heads[1]);
+  assert.ok(gh.calls.every((args) => args[1] !== 'merge'));
 });

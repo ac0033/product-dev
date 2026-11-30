@@ -142,3 +142,28 @@ test('B7：旧 gh 响应缺少 isDraft 时按非草稿处理', async () => {
   assert.equal(result.ok, true);
   assert.equal(result.st.draft, false);
 });
+
+test('C-M5：绿灯查询恰到上限可通过，超出一毫秒则超时', () => {
+  for (const duration of [60000, 60001]) {
+    const clock = ciClock();
+    const gh = ciGh(() => {
+      clock.sleep(duration);
+      return ciView(A);
+    });
+    const result = lib.waitForCi({ root, pr: '7', gh, minutes: 1, ...clock, log() {} });
+    assert.equal(result.ok, duration === 60000);
+    if (!result.ok) {
+      assert.equal(result.reason, 'timeout');
+      assert.match(result.lines.join(' '), /最后一次查询在上限之后才返回/);
+    }
+  }
+});
+
+test('C-M2：读取 PR 目标分支，旧响应缺字段时返回 null', () => {
+  for (const baseRefName of ['release/v1', undefined]) {
+    const gh = ciGh(ciView(A, [greenCheck], { baseRefName }));
+    const st = lib.readPr(root, '7', gh);
+    assert.ok(gh.calls[0].at(-1).split(',').includes('baseRefName'));
+    assert.equal(st.baseRef, baseRefName ?? null);
+  }
+});

@@ -82,12 +82,14 @@ for (const [name, ref] of [['同名标签', 'refs/tags/main'], ['其他分支', 
 
 test('B8：显式远端基准去掉远端名前缀并保留分支全名', () => {
   const root = repo({ reviewFlow: 'pr', base: 'origin/release/stable' });
+  git(root, ['remote', 'add', 'origin', '.']);
   git(root, ['update-ref', 'refs/remotes/origin/release/stable', 'main']);
   blocked(verifyPush({ root, stdin: update(root, 'refs/heads/release/stable') }), 'release/stable', /复审流程为 pr/);
 });
 
 test('B8：auto 取 origin/HEAD 指向的分支', () => {
   const root = repo({ reviewFlow: 'pr', base: 'auto' });
+  git(root, ['remote', 'add', 'origin', '.']);
   git(root, ['update-ref', 'refs/remotes/origin/trunk', 'main']);
   git(root, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/trunk']);
   blocked(verifyPush({ root, stdin: update(root, 'refs/heads/trunk') }), 'trunk', /复审流程为 pr/);
@@ -104,4 +106,37 @@ test('B8：功能分支关闭保护仍按基准提交上的 true 拦截', () => 
   setGate(root, { base: 'main', reviewFlow: 'pre-push', protectBase: false });
   commitAll(root, '分支修改保护设置');
   blocked(verifyPush({ root, stdin: deletion(root, 'refs/heads/main') }), 'main', /protectBase 已开启/);
+});
+
+test('C-H1：远端名含斜杠时只保护最长前缀对应的基准分支', () => {
+  const base = 'refs/remotes/team/origin/main';
+  const root = repo({ reviewFlow: 'pr', base });
+  git(root, ['remote', 'add', 'team/origin', '.']);
+  git(root, ['config', 'remote.team.url', '.']); // 兼容旧仓库中已存在的重叠远端名
+  git(root, ['update-ref', base, 'main']);
+  for (const action of [update, deletion]) {
+    blocked(verifyPush({ root, stdin: action(root, 'refs/heads/main') }), 'main', /复审流程为 pr/);
+    allowed(verifyPush({ root, stdin: action(root, 'refs/heads/origin/main') }));
+  }
+});
+
+test('C-H1：跟踪引用找不到对应远端时拒绝放行', () => {
+  const base = 'refs/remotes/gone/main';
+  const root = repo({ reviewFlow: 'pr', base });
+  git(root, ['update-ref', base, 'main']);
+  assert.throws(() => verifyPush({ root, stdin: deletion(root, 'refs/heads/topic') }), /远端/);
+});
+
+test('C-H1：远端 HEAD 不能指明分支时拒绝放行', () => {
+  const root = repo({ reviewFlow: 'pr', base: 'origin/HEAD' });
+  git(root, ['remote', 'add', 'origin', '.']);
+  git(root, ['update-ref', 'refs/remotes/origin/HEAD', 'main']);
+  assert.throws(() => verifyPush({ root, stdin: deletion(root, 'refs/heads/main') }), /无法确定/);
+});
+
+test('K-M4：工作区配置损坏时仍放行纯标签删除', () => {
+  const root = repo({ reviewFlow: 'pr' });
+  write(root, 'engineering.config.json', '{');
+  allowed(verifyPush({ root, stdin: deletion(root, 'refs/tags/main') }));
+  assert.throws(() => verifyPush({ root, stdin: deletion(root, 'refs/tags/main') + deletion(root, 'refs/heads/main') }), /JSON/);
 });
