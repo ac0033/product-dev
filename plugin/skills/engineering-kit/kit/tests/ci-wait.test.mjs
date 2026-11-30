@@ -167,3 +167,37 @@ test('C-M2：读取 PR 目标分支，旧响应缺字段时返回 null', () => {
     assert.equal(st.baseRef, baseRefName ?? null);
   }
 });
+
+test('R2 C-M1：读取 PR 的 url，旧响应返回 null', () => {
+  for (const url of ['https://github.com/team/project/pull/7', undefined]) {
+    const gh = ciGh(ciView(A, [greenCheck], { url }));
+    assert.equal(lib.readPr(root, '7', gh).url, url ?? null);
+    assert.ok(gh.calls[0].at(-1).split(',').includes('url'));
+  }
+});
+
+test('R2 C-M2：查询收到剩余预算，最少一秒，预算耗尽后不再查询', () => {
+  const clock = ciClock();
+  const budgets = [];
+  const gh = (args, cwd, opts) => {
+    budgets.push(opts?.timeoutMs);
+    return ciGh(ciView(A, [pendingCheck]))(args);
+  };
+  const result = lib.waitForCi({ root, pr: '7', minutes: 0.675, gh, ...clock, log() {} });
+  assert.equal(result.reason, 'timeout');
+  assert.deepEqual(budgets, [40500, 20500, 1000]);
+  assert.match(result.lines.join(' '), /unit/);
+});
+
+test('R2 C-M2：CI 查询超时返回 timeout，其他查询错误照常抛出', () => {
+  const query = (gh) => lib.waitForCi({ root, pr: '7', gh, ...ciClock(), log() {} });
+  const slow = () => ({ error: Object.assign(new Error('超时'), { code: 'ETIMEDOUT' }) });
+  assert.throws(() => lib.readPr(root, '7', slow), { code: 'EK_GH_TIMEOUT' });
+  for (const gh of [slow, () => { throw Object.assign(new Error('超时'), { code: 'EK_GH_TIMEOUT' }); }]) {
+    const result = query(gh);
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'timeout');
+    assert.match(result.lines.join(' '), /CI 查询在剩余预算内没有返回/);
+  }
+  assert.throws(() => query(() => ({ status: 1, stderr: '查询失败' })), /查询失败/);
+});

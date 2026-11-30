@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { toProfile } from '../gate/config.mjs';
+import { splitRemoteRef } from '../gate/lib.mjs';
 import { verifyPush } from '../gate/verify.mjs';
 import { commitAll, git, TEST_CONFIG, tmpRepo, write } from './helpers.mjs';
 
@@ -108,12 +109,13 @@ test('B8：功能分支关闭保护仍按基准提交上的 true 拦截', () => 
   blocked(verifyPush({ root, stdin: deletion(root, 'refs/heads/main') }), 'main', /protectBase 已开启/);
 });
 
-test('C-H1：远端名含斜杠时只保护最长前缀对应的基准分支', () => {
+test('C-H1：远端名含斜杠时只保护其 fetch refspec 对应的基准分支', () => {
   const base = 'refs/remotes/team/origin/main';
   const root = repo({ reviewFlow: 'pr', base });
   git(root, ['remote', 'add', 'team/origin', '.']);
   git(root, ['config', 'remote.team.url', '.']); // 兼容旧仓库中已存在的重叠远端名
   git(root, ['update-ref', base, 'main']);
+  assert.deepEqual(splitRemoteRef(root, base), { remote: 'team/origin', branch: 'main' });
   for (const action of [update, deletion]) {
     blocked(verifyPush({ root, stdin: action(root, 'refs/heads/main') }), 'main', /复审流程为 pr/);
     allowed(verifyPush({ root, stdin: action(root, 'refs/heads/origin/main') }));
@@ -140,3 +142,56 @@ test('K-M4：工作区配置损坏时仍放行纯标签删除', () => {
   allowed(verifyPush({ root, stdin: deletion(root, 'refs/tags/main') }));
   assert.throws(() => verifyPush({ root, stdin: deletion(root, 'refs/tags/main') + deletion(root, 'refs/heads/main') }), /JSON/);
 });
+
+for (const [remote, target] of [['origin', 'origin'], ['team', 'team/origin']]) {
+  test(`R2 C-H1：按 ${remote} 的 fetch 映射保护 main 的更新和删除`, () => {
+    const base = 'refs/remotes/' + target + '/main';
+    const root = repo({ reviewFlow: 'pr', base });
+    git(root, ['remote', 'add', remote, '.']);
+    if (remote === 'team') git(root, ['config', 'remote.team.fetch', '+refs/heads/*:refs/remotes/team/origin/*']);
+    git(root, ['update-ref', base, 'main']);
+    assert.deepEqual(splitRemoteRef(root, base), { remote, branch: 'main' });
+    for (const action of [update, deletion]) {
+      blocked(verifyPush({ root, stdin: action(root, 'refs/heads/main') }), 'main', /复审流程为 pr/);
+      allowed(verifyPush({ root, stdin: action(root, 'refs/heads/origin/main') }));
+    }
+  });
+}
+
+test('R2 C-H1：代入通配部分后判定源引用是否属于分支', () => {
+  const root = tmpRepo();
+  git(root, ['remote', 'add', 'team', '.']);
+  git(root, ['config', 'remote.team.fetch', '+refs/*/stable:refs/remotes/team/*-stable']);
+  assert.deepEqual(splitRemoteRef(root, 'refs/remotes/team/heads/release-stable'), { remote: 'team', branch: 'release/stable' });
+  assert.throws(() => splitRemoteRef(root, 'refs/remotes/team/tags/release-stable'), /无法唯一确定/);
+});
+
+for (const kind of ['两个远端', '同一远端两条映射', '没有分支映射']) {
+  test('R2 C-H1：' + kind + '时说明命中情况并拒绝整批推送', () => {
+    const base = 'refs/remotes/team/main';
+    const root = repo({ reviewFlow: 'pr', base });
+    git(root, ['remote', 'add', 'team', '.']);
+    if (kind === '两个远端') {
+      git(root, ['remote', 'add', 'other', '.']);
+      git(root, ['config', 'remote.other.fetch', 'refs/heads/trunk:' + base]);
+    } else if (kind === '同一远端两条映射') {
+      git(root, ['config', '--add', 'remote.team.fetch', 'refs/heads/trunk:' + base]);
+    } else {
+      git(root, ['config', 'remote.team.fetch', 'refs/tags/*:refs/remotes/team/*']);
+    }
+    git(root, ['update-ref', base, 'main']);
+    const check = (e) => {
+      assert.ok(e.message.includes(base), e.message);
+      assert.match(e.message, /无法唯一确定.*modules\.gate\.base.*refs\/heads.*fetch refspec/);
+      if (kind === '没有分支映射') assert.match(e.message, /无映射|命中.*无|映射.*无/);
+      else {
+        assert.match(e.message, /team.*main/);
+        assert.ok(e.message.includes(kind === '两个远端' ? 'other' : 'team'));
+        assert.match(e.message, /trunk/);
+      }
+      return true;
+    };
+    assert.throws(() => splitRemoteRef(root, base), check);
+    assert.throws(() => verifyPush({ root, stdin: update(root, 'refs/heads/topic') + deletion(root, 'refs/heads/old') }), check);
+  });
+}
