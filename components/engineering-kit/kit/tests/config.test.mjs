@@ -262,3 +262,39 @@ test('R4-1 testReports 只许仓库相对 glob：绝对路径、含 .. 段、含
     assert.doesNotThrow(() => normalizeConfig(gateCfg({ testReports: good })), JSON.stringify(good));
   }
 });
+
+test('B8：protectBase 缺省时有效配置为 null', () => {
+  assert.equal(normalizeConfig(gateCfg({})).protectBase, null);
+});
+
+test('B8：显式布尔值原样进入有效配置', () => {
+  for (const value of [true, false]) {
+    assert.equal(normalizeConfig(gateCfg({ protectBase: value })).protectBase, value);
+  }
+});
+
+test('B8：非布尔 protectBase 报错并指出配置路径', () => {
+  for (const value of ['false', 0, null, [], {}]) {
+    assert.throws(() => normalizeConfig(gateCfg({ protectBase: value })), /modules\.gate\.protectBase/, JSON.stringify(value));
+  }
+});
+
+test('B8：protectBase 属于基准提交上的判定策略字段', () => {
+  assert.ok(POLICY_KEYS.includes('protectBase'), 'POLICY_KEYS 缺少 protectBase');
+});
+
+test('B8：config.mjs 的 baseProtected 以显式设置优先、流程默认值兜底', async () => {
+  const { baseProtected } = await import('../gate/config.mjs');
+  assert.equal(typeof baseProtected, 'function', 'config.mjs 须导出 baseProtected');
+  for (const [reviewFlow, protectBase, expected] of [
+    ['pr', null, true], ['pre-push', null, false], ['pr', false, false], ['pre-push', true, true],
+  ]) {
+    assert.equal(baseProtected({ reviewFlow, protectBase }), expected, `${reviewFlow}, protectBase=${protectBase}`);
+  }
+});
+
+test('B8：配置模板说明 protectBase 的默认值取决于复审流程', () => {
+  const template = JSON.parse(readFileSync(TEMPLATE, 'utf8'));
+  const notes = [template._说明, template.modules.gate._说明].filter(Boolean).join('\n');
+  assert.match(notes, /protectBase[^。]*(?:reviewFlow|复审流程|pre-push)/);
+});

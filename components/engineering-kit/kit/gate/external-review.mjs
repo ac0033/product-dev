@@ -9,7 +9,7 @@
 //     共用的 .git/config 里别的分支的上游跟踪项（branch.<名>.merge / description，以及指向已配置远端名的 branch.<名>.remote）的变化不算，当前分支的 remote、merge 照算
 //     （本机别的会话 push -u 会写它们，见 configFingerprint），其余配置键（含 branch.*.pushRemote、指向地址的 remote）与钩子目录照旧核对。
 //   - 代码按发现确定结论。结构化数据和输入分别保存指纹，可登记时附 Markdown 报告供人阅读。
-//     登记只使用过指纹核对的数据快照；中高风险由主对话核对证据后补登。
+//     登记只使用过指纹核对的数据快照；中高风险由主对话核对证据后补登。等待 CI 查询失败时保留报告并提示补登命令。
 //   - 实际模型拿不到时留空，不用请求模型冒充；拿不到实际模型或与请求不符时不可登记。
 // 配置分层：项目公开配置（基准提交上的 engineering.config.json 的 modules.review.externalExecutors）只列允许的执行器名；
 //   本机配置（默认 ~/.engineering-kit/external-review.json，或环境变量 EK_EXTERNAL_REVIEW_CONFIG 指定，不能放在仓库里）
@@ -26,6 +26,7 @@
 //          --accept（只用于 register，run 不接受）：运行判定为不通过、用户已知情并决定接受其中的问题时登记 accept，须同时带 --user-decision。
 //          external: 开头的复审者名只经本文件登记，review.mjs 命令行不接受，防伪约束不因这两个参数放宽）
 //       node scripts/engineering/gate/external-review.mjs executor codex   （执行器本身：标准输入任务 JSON → 标准输出结果 JSON）
+// register、run --register 可带 --wait-ci[=分钟]：读回或保存报告后，先在 PR 登记锁外等被审提交的 CI，再登记。
 // limits.maxTurns 交给执行器自己执行；内置 Codex 执行器不给工具、只有一轮回答，没有轮次参数，只靠硬超时。
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -33,7 +34,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { baseRevision, defaultGh, EMPTY_TREE, forkPoint, git, isMain, loadConfig, prLogFile, prNumber, readPr, repoRoot } from './lib.mjs';
+import { baseRevision, defaultGh, EMPTY_TREE, forkPoint, git, isMain, loadConfig, parseWaitCi, prLogFile, prNumber, readPr, repoRoot, waitForCi } from './lib.mjs';
 import { EXTERNAL_REVIEWER_PREFIX, prRoundState, readFailureFindings, readLog, recordReview } from './review.mjs';
 import { FINAL_ROUND_TEXT, admitRegistration, finalRoundTarget } from './review-rounds.mjs';
 
@@ -816,6 +817,7 @@ function followupFindings(entries, kind, headSha) {
 export async function runExternalReview(opts) {
   const { root, executor: name, kind = 'code', round = 'first', pr, gh = defaultGh, signal } = opts;
   const risk = opts.risk ?? 'low';
+  if (opts.waitMinutes != null && (!opts.register || pr === undefined)) throw new Error('run 的 --wait-ci 需要 --register 和 --pr');
   if (!['low', 'high'].includes(risk)) throw new Error('--risk 只能是 low 或 high');
   checkContextSize(opts.contextText, '--context');
   checkContextSize(opts.priorReport, '--prior-report');
@@ -961,7 +963,7 @@ export async function runExternalReview(opts) {
       lines.push(`登记（${pr !== undefined ? 'pr 流程等 CI 全部通过后再登记；' : ''}登记时再核对一次最终提交）：${later}`);
       return { ...base, reportPath, ok: true, message: lines.join('\n') };
     }
-    const registration = registerReport({ root, headSha, kind, verdict: assessment.verdict, reviewer, reviewData, summary: opts.summary || `外部复审（${result.provenance.actualModel}）`, pr, gh, userDecision: opts.userDecision });
+    const registration = registerWhenReady({ root, headSha, kind, verdict: assessment.verdict, reviewer, reviewData, summary: opts.summary || `外部复审（${result.provenance.actualModel}）`, pr, gh, userDecision: opts.userDecision }, opts.waitMinutes);
     lines.push(registration.message);
     if (!registration.ok) lines.push(`没有登记成功；报告已留在运行目录，条件满足后用这条命令补登，不必重跑模型：${later}${USER_DECISION_HINT}`);
     return { ...base, reportPath, registration, ok: registration.ok, message: lines.join('\n') };
@@ -992,6 +994,23 @@ function registerCommand(runDir, pr) {
 
 /** 登记没成功时附在补登命令后的说明：用户决定放行的两种写法。 */
 const USER_DECISION_HINT = '；已审满轮次上限、用户同意继续的，命令后加 --user-decision "<用户的决定及出处>"；报告判定不通过、用户已知情并决定接受其中问题的，另加 --accept（同样须带 --user-decision）';
+
+/** 报告已发布或校验后才等 CI；沿用报告原始提交，锁内仍由登记入口核对。 */
+function registerWhenReady(report, minutes) {
+  if (minutes != null) {
+    const { root, pr, gh, headSha } = report;
+    if (pr == null) return { ok: false, message: 'pre-push 不接受 --wait-ci，等待 CI 需要 --pr' };
+    const no = prNumber(pr);
+    const { requiredChecks } = loadConfig(root);
+    try {
+      const waited = waitForCi({ root, pr: no, gh, expectHead: headSha, minutes, requiredChecks });
+      if (!waited.ok) return { ok: false, message: waited.lines.join('\n') };
+    } catch (error) {
+      return { ok: false, message: '等待 CI 时查询失败：' + error.message };
+    }
+  }
+  return registerReport(report);
+}
 
 /**
  * 登记一份外部复审报告，绑定复审者实际看过的最终提交 headSha：
@@ -1026,7 +1045,7 @@ export function registerReport({ root, headSha, kind, verdict, reviewer, reviewD
  * 运行目录必须在仓库之外，判定必须是可登记的；--pr 不写时用运行时记下的 PR 编号。返回 { ok, message, registration? }。
  * userDecision、accept 的含义见 registerReport：超过轮次上限后带用户决定重登 pass、fail；判不通过的运行按用户决定 accept。
  */
-export function registerRun({ root, runDir, pr, summary, gh = defaultGh, userDecision, evidenceChecked, accept = false }) {
+export function registerRun({ root, runDir, pr, summary, gh = defaultGh, userDecision, evidenceChecked, accept = false, waitMinutes }) {
   const dir = path.resolve(runDir);
   if (inside(root, dir)) return { ok: false, message: `运行目录 ${dir} 在仓库里，不是外部复审的运行目录` };
   // 结果在 result/ 下（0.10.1 起整组原子发布）；0.10.0 及更早的运行目录没有 result/，结果文件在根下
@@ -1060,10 +1079,10 @@ export function registerRun({ root, runDir, pr, summary, gh = defaultGh, userDec
     return { ok: false, message: `运行目录里的文件互相对不上，不能补登：${e.message}` };
   }
   const usePr = pr ?? saved.meta?.pr ?? undefined;
-  const registration = registerReport({
+  const registration = registerWhenReady({
     root, headSha: request.target.headSha, kind: request.review.kind, verdict: saved.assessment.verdict, reviewer: saved.meta.reviewer,
     reviewData, evidenceChecked, summary: summary || `外部复审（${saved.provenance?.actualModel ?? '未知模型'}）`, pr: usePr === null ? undefined : usePr, gh, userDecision, accept,
-  });
+  }, waitMinutes);
   return { ...registration, message: registration.message };
 }
 
@@ -1384,6 +1403,10 @@ function parseArgs(argv, command) {
     : ['executor', 'kind', 'round', 'pr', 'base', 'head', 'model', 'model-chosen-by', 'model-reason', 'effort', 'timeout-sec', 'max-turns', 'max-diff-kb', 'context', 'prior-report', 'out-dir', 'register', 'summary', 'user-decision', 'risk'];
   const out = {};
   for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--wait-ci' || argv[i].startsWith('--wait-ci=')) {
+      out.waitMinutes = parseWaitCi(argv[i] === '--wait-ci' ? true : argv[i].slice('--wait-ci='.length));
+      continue;
+    }
     const k = argv[i].replace(/^--/, '');
     if (command === 'run' && k === 'accept') throw new Error('--accept 只用于 register');
     if (!argv[i].startsWith('--') || !allowed.includes(k)) throw new Error(`未知参数：${argv[i]}`);
@@ -1423,7 +1446,7 @@ if (isMain(import.meta.url)) {
     try {
       const a = parseArgs([sub, ...rest].filter((x) => x !== undefined), cmd);
       if (!a['run-dir']) throw new Error('register 须带 --run-dir <运行目录>');
-      const res = registerRun({ root: repoRoot(), runDir: a['run-dir'], pr: a.pr, summary: a.summary, userDecision: a['user-decision'], evidenceChecked: a['evidence-checked'], accept: a.accept === true });
+      const res = registerRun({ root: repoRoot(), runDir: a['run-dir'], pr: a.pr, summary: a.summary, userDecision: a['user-decision'], evidenceChecked: a['evidence-checked'], accept: a.accept === true, waitMinutes: a.waitMinutes });
       console.log(res.message);
       process.exit(res.ok ? 0 : 1);
     } catch (e) {
@@ -1453,7 +1476,7 @@ if (isMain(import.meta.url)) {
       if (a['max-turns'] !== undefined) limits.maxTurns = Math.floor(num('max-turns'));
       if (a['max-diff-kb'] !== undefined) limits.maxDiffBytes = num('max-diff-kb') * 1024;
       const res = await runExternalReview({
-        root: repoRoot(), executor: a.executor, kind: a.kind, risk: a.risk, round: a.round, pr: a.pr, base: a.base, head: a.head,
+        root: repoRoot(), executor: a.executor, kind: a.kind, risk: a.risk, round: a.round, pr: a.pr, base: a.base, head: a.head, waitMinutes: a.waitMinutes,
         model: a.model, modelChosenBy: a['model-chosen-by'], modelReason: a['model-reason'], effort: a.effort, limits,
         contextText: read(a.context), priorReport: read(a['prior-report']), outDir: a['out-dir'], register: a.register, summary: a.summary, userDecision: a['user-decision'], signal: ac.signal,
       });

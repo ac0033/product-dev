@@ -373,9 +373,15 @@ jobs:
   changes:
     name: changes
     if: github.event.pull_request.draft != true
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      statuses: read
     runs-on: ${linux}
     outputs:
-      code: \${{ steps.diff.outputs.code }}
+      code: \${{ steps.skip.outputs.skip == 'true' && 'false' || steps.diff.outputs.code }}
+      reason: \${{ steps.skip.outputs.reason }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -389,7 +395,14 @@ jobs:
           EVENT: \${{ github.event_name }}
           BASE_SHA: \${{ github.event.pull_request.base.sha }}
 ${envBlock}        run: |
-${detect}
+${detect}      - id: skip
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        env:
+          GH_TOKEN: \${{ github.token }}
+          SHA: \${{ github.sha }}
+          REPO: \${{ github.repository }}
+        run: node scripts/engineering/gate/main-skip.mjs --sha "$SHA" --repo "$REPO" --require ci-gate
   test:
     name: test (\${{ matrix.os }})
     needs: changes
@@ -416,10 +429,13 @@ ${testEnvBlock}
           CHANGES: \${{ needs.changes.result }}
           TEST: \${{ needs.test.result }}
           CODE: \${{ needs.changes.outputs.code }}
+          REASON: \${{ needs.changes.outputs.reason }}
         run: |
           [ "$CHANGES" = success ] || { echo "changes: $CHANGES"; exit 1; }
           if [ "$CODE" = true ]; then
             [ "$TEST" = success ] || { echo "test: $TEST"; exit 1; }
+          elif [ -n "$REASON" ]; then
+            echo "测试已跳过：$REASON"
           else
             echo "只改免审文档：测试已跳过"
           fi
