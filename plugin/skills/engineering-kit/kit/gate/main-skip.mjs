@@ -37,14 +37,14 @@ export function decideMainSkip({ sha, repo, require: required = [], gh = default
       const check = JSON.parse(line);
       if (typeof check?.name !== 'string' || !check.name.trim()) return result(false, 'CI 检查缺少名称');
       if (check.status !== 'completed') return result(false, `检查 ${check.name} 尚未完成（状态 ${check.status ?? '缺失'}）`);
-      if (check.conclusion === 'neutral') continue;
-      if (check.conclusion !== 'success' && check.conclusion !== 'skipped') {
+      if (check.conclusion === 'neutral' || check.conclusion === 'skipped') continue;
+      if (check.conclusion !== 'success') {
         return result(false, `检查 ${check.name} 的结论为 ${check.conclusion ?? '缺失'}`);
       }
       passed.add(check.name);
     }
     const missing = required.filter((name) => !passed.has(name));
-    if (missing.length) return result(false, `必需检查缺少成功或跳过记录：${missing.join('、')}`);
+    if (missing.length) return result(false, `必需检查没有成功：${missing.join('、')}`);
     const response = JSON.parse(api(`${commits}/${headSha}/status`, '--paginate', '--slurp'));
     const statusPages = Array.isArray(response) ? response : [response];
     if (!statusPages.length || statusPages.some((page) => !Array.isArray(page?.statuses))) {

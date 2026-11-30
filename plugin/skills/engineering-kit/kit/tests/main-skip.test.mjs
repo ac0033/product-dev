@@ -27,7 +27,7 @@ const commit = (treeSha) => JSON.stringify({ commit: { tree: { sha: treeSha } } 
 function responses(overrides = {}) {
   return {
     [pulls]: JSON.stringify([pr]), [merged]: commit(tree), [reviewed]: commit(tree),
-    [runs]: checks(check('linux'), check('windows', 'skipped'), check('metrics', 'neutral')),
+    [runs]: checks(check('linux'), check('windows'), check('metrics', 'neutral')),
     [statusPath]: JSON.stringify([{ statuses: [] }]),
     ...overrides,
   };
@@ -144,17 +144,22 @@ test('B10：gh 抛出查询异常时仍返回不跳过', async () => {
   assert.match(result.reason, /gh|查询|失败|错误|无法/i);
 });
 
-test('B10：同名必需检查至少有一项 success 或 skipped 就满足要求', async () => {
+test('B10：同名必需检查只有 neutral 和 skipped、缺少 success 时不跳过', async () => {
   const result = await decide(runList(check('linux', 'neutral'), check('linux', 'skipped'), check('windows')));
-  assert.equal(result.skip, true, result.reason);
+  assert.equal(result.skip, false, result.reason);
+  singleLine(result.reason);
+  assert.match(result.reason, /linux/);
+  assert.match(result.reason, /没有成功/);
 });
 
-test('R3 C-M4：同一必需检查只有 skipped 时主干跳测、PR 合并拒绝', async () => {
+test('R3 C-M4：同一必需检查只有 skipped 时主干不跳过、PR 合并也拒绝', async () => {
   const required = ['windows'];
   const runs = [check('windows', 'skipped')];
   const main = await decide(runList(...runs), required);
-  assert.equal(main.skip, true, main.reason);
-  assert.match(main.reason, /1 项 CheckRun/);
+  assert.equal(main.skip, false, main.reason);
+  singleLine(main.reason);
+  assert.match(main.reason, /windows/);
+  assert.match(main.reason, /没有成功/);
   const pr = ciStatus(runs.map((run) => ({ ...run, __typename: 'CheckRun' })), required);
   assert.match(pr.problems.join(' '), /必需检查没有成功.*windows.*SKIPPED/i);
 });
@@ -237,4 +242,18 @@ test('C-M1：无提交状态及全部成功时分别报告两类证据数量', a
     assert.match(result.reason, /3 项 CheckRun/);
     assert.ok(result.reason.includes(statuses.length + ' 项提交状态'), result.reason);
   }
+});
+
+test('必需检查仅 skipped 时不跳过，success 时仍跳过，非必需检查 skipped 仍放行', async () => {
+  const skippedReq = await decide(runList(check('linux'), check('windows', 'skipped')));
+  assert.equal(skippedReq.skip, false, skippedReq.reason);
+  singleLine(skippedReq.reason);
+  assert.match(skippedReq.reason, /windows/);
+  assert.match(skippedReq.reason, /没有成功/);
+
+  const okWithOptSkipped = await decide(runList(check('linux'), check('windows'), check('optional', 'skipped'), check('metrics', 'neutral')));
+  assert.equal(okWithOptSkipped.skip, true, okWithOptSkipped.reason);
+
+  const dupWithSuccess = await decide(runList(check('linux', 'skipped'), check('linux', 'success'), check('windows')));
+  assert.equal(dupWithSuccess.skip, true, dupWithSuccess.reason);
 });

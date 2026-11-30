@@ -34,7 +34,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { baseRevision, defaultGh, EMPTY_TREE, forkPoint, git, isMain, loadConfig, parseWaitCi, prLogFile, prNumber, readPr, repoRoot, waitForCi } from './lib.mjs';
+import { assertPolicy, baseRevision, defaultGh, EMPTY_TREE, forkPoint, git, isMain, loadConfig, parseWaitCi, prLogFile, prNumber, readPr, repoRoot, waitForCi } from './lib.mjs';
 import { EXTERNAL_REVIEWER_PREFIX, prRoundState, readFailureFindings, readLog, recordReview } from './review.mjs';
 import { FINAL_ROUND_TEXT, admitRegistration, finalRoundTarget } from './review-rounds.mjs';
 
@@ -1000,10 +1000,20 @@ function registerWhenReady(report, minutes) {
   if (minutes != null) {
     const { root, pr, gh, headSha } = report;
     if (pr == null) return { ok: false, message: 'pre-push 不接受 --wait-ci，等待 CI 需要 --pr' };
-    const no = prNumber(pr);
-    const { requiredChecks } = loadConfig(root);
+    let no;
+    let waitMinutes;
+    let requiredChecks;
     try {
-      const waited = waitForCi({ root, pr: no, gh, expectHead: headSha, minutes, requiredChecks });
+      no = prNumber(pr);
+      waitMinutes = parseWaitCi(minutes);
+      const config = loadConfig(root);
+      assertPolicy(config);
+      ({ requiredChecks } = config);
+    } catch (error) {
+      return { ok: false, message: '等待 CI 前校验失败：' + error.message };
+    }
+    try {
+      const waited = waitForCi({ root, pr: no, gh, expectHead: headSha, minutes: waitMinutes, requiredChecks });
       if (!waited.ok) return { ok: false, message: waited.lines.join('\n') };
     } catch (error) {
       return { ok: false, message: '等待 CI 时查询失败：' + error.message };

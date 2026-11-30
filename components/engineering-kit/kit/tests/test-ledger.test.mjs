@@ -1119,3 +1119,32 @@ test('F27 台账锁名：POSIX 上目录链接后接 .. 回到链接目标的上
   fs.symlinkSync('alias/../y.jsonl', path.join(dir, 'link.jsonl'), 'file');
   assert.equal(ledgerLockName(path.join(dir, 'link.jsonl')), ledgerLockName(path.join(dir, 'real', 'y.jsonl')));
 });
+
+test('recordTests 的 --out 在 POSIX 下经目录链接后接 .. 写入语义目标且不创建词法折叠文件', { skip: process.platform === 'win32' && 'Windows 按文字折叠 ..' }, async (t) => {
+  const { ledgerLockName, metricsConfig, readLedger, recordTests } = await lib();
+  const { withLock } = await import('../gate/lib.mjs');
+  const root = repoWithTests();
+  const dir = tmpDir('ekit-out-symlink-');
+  const sub = path.join(dir, 'real', 'sub');
+  fs.mkdirSync(sub, { recursive: true });
+  try {
+    fs.symlinkSync(sub, path.join(dir, 'alias'), 'dir');
+  } catch (error) {
+    t.skip(`此平台建不了符号链接：${error.code}`);
+    return;
+  }
+  const viaAlias = dir + '/alias/../ledger.jsonl';
+  const semantic = path.join(dir, 'real', 'ledger.jsonl');
+  const lexical = path.join(dir, 'ledger.jsonl');
+  const config = metricsConfig(root);
+  assert.throws(
+    () => withLock(root, ledgerLockName(semantic), () => recordTests({ root, config, patterns: [], exitCode: 0, out: viaAlias })),
+    /被占用/,
+  );
+  recordTests({ root, config, patterns: [], exitCode: 0, out: viaAlias });
+  const r = cli(root, ['record', '--exit-code', '0', '--source', 'local', '--out', viaAlias]);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.equal(fs.existsSync(semantic), true, '应写入符号链接解析后的语义目标');
+  assert.equal(readLedger(semantic).entries.length, 2);
+  assert.equal(fs.existsSync(lexical), false, '词法折叠得到的文件不应被创建');
+});

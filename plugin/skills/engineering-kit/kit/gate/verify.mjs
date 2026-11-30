@@ -13,6 +13,7 @@
 //   （闸门核对的就是它）或已在基准分支里。受保护的基准分支禁止更新和删除，纯删除非分支引用直接放行。
 // 用法：node scripts/engineering/gate/verify.mjs
 //       node scripts/engineering/gate/verify.mjs --pre-push <远端名> <远端地址>   （由 pre-push 钩子调用，stdin 为推送的引用）
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { baseProtected } from './config.mjs';
 import { checkAssertions } from './check-assertions.mjs';
@@ -142,14 +143,30 @@ export function onlyDeletes(updates) {
 /** 把本地或远端跟踪分支换算成推送目标。空树和非分支基准没有对应目标；解析出错时拒绝放行。 */
 function basePushRef(root, base) {
   if (base === EMPTY_TREE) return null;
-  const ref = /^(?:refs\/remotes\/)?([^/]+)\/HEAD$/.exec(base);
-  const result = ref
-    ? git(root, ['symbolic-ref', `refs/remotes/${ref[1]}/HEAD`])
-    : git(root, ['rev-parse', '--symbolic-full-name', '--verify', base]);
+  const result = git(root, ['rev-parse', '--symbolic-full-name', '--verify', base]);
   if (!result.ok || result.err.trim()) throw new Error(`无法确定基准分支 ${base} 的推送目标：${result.err.trim()}`);
-  const full = result.out.trim();
+  let full = result.out.trim();
   if (full.startsWith('refs/heads/')) return full;
-  if (full.startsWith('refs/remotes/')) return 'refs/heads/' + splitRemoteRef(root, full).branch;
+  if (full.startsWith('refs/remotes/')) {
+    for (let i = 0; i < 5; i++) {
+      const sym = spawnSync('git', ['-c', 'core.quotepath=off', 'symbolic-ref', '--quiet', full], { cwd: root, encoding: 'utf8' });
+      // --quiet 下退出码 1 且无错误输出表示不是符号引用，也可能是引用刚被并发删除：再核实引用仍在，否则拒绝放行。
+      if (!sym.error && sym.status === 1 && !(sym.stderr || '').trim()) {
+        const exists = spawnSync('git', ['-c', 'core.quotepath=off', 'rev-parse', '--verify', '--quiet', full], { cwd: root, encoding: 'utf8' });
+        if (exists.error || exists.status !== 0 || (exists.stderr || '').trim()) {
+          const detail = exists.error?.message || (exists.stderr || '').trim() || `引用 ${full} 在两次查询之间消失或已不可读`;
+          throw new Error(`无法确定基准分支 ${base} 的推送目标：${detail}`);
+        }
+        return 'refs/heads/' + splitRemoteRef(root, full).branch;
+      }
+      if (sym.error || sym.status !== 0 || (sym.stderr || '').trim()) {
+        const detail = sym.error?.message || (sym.stderr || '').trim() || `git 未正常退出（退出码 ${sym.status}）`;
+        throw new Error(`无法确定基准分支 ${base} 的推送目标：${detail}`);
+      }
+      full = (sym.stdout || '').trim();
+    }
+    throw new Error(`无法确定基准分支 ${base} 的推送目标：符号引用嵌套过深`);
+  }
   return null;
 }
 
@@ -170,7 +187,8 @@ export function pushRefProblems(root, config, updates) {
   for (const u of branches) {
     if (u.remoteRef === protectedRef) {
       const cause = config.protectBase === true ? 'protectBase 已开启' : '复审流程为 pr';
-      problems.push(`不允许直接推送基准分支 ${protectedRef.slice('refs/heads/'.length)}（${cause}）：走功能分支 → PR → merge.mjs 合并入口；确要例外，先经 PR 在主干上把 modules.gate.protectBase 改为 false`);
+      const entry = config.reviewFlow === 'pr' ? 'merge.mjs 合并入口' : '项目约定的合并入口';
+      problems.push(`不允许直接推送基准分支 ${protectedRef.slice('refs/heads/'.length)}（${cause}）：走功能分支 → PR → ${entry}；确要例外，先经 PR 在主干上把 modules.gate.protectBase 改为 false`);
       continue;
     }
     if (ZERO_SHA.test(u.localSha)) continue;

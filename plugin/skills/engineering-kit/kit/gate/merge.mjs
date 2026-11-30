@@ -197,11 +197,21 @@ function updateBranch(root, pr, gh, head) {
   throw new Error(`更新 PR 分支失败：${result?.error?.message || detail || '无法取得 update-branch 的响应'}`);
 }
 
-/** 更新后的 PR 头须在一分钟内变化，遇关闭、草稿、冲突或读取失败均停止。 */
+/** 更新后的 PR 头须在一分钟内变化；每次查询按单调时钟受剩余预算约束，超时、关闭、草稿、冲突或读取失败均停止。 */
 function updatedHead({ root, pr, gh, sleep, now, pollMs }, oldHead) {
   const deadline = now() + 60000;
   for (;;) {
-    const view = JSON.parse(runGh(gh, ['pr', 'view', pr, '--json', 'state,isDraft,headRefOid,mergeable,mergeStateStatus'], root));
+    const remaining = deadline - now();
+    if (remaining <= 0) throw new Error('更新后确认超时：更新分支后等了 60 秒，PR 最终提交仍未变化');
+    let out;
+    try {
+      out = runGh(gh, ['pr', 'view', pr, '--json', 'state,isDraft,headRefOid,mergeable,mergeStateStatus'], root, { timeoutMs: Math.max(1, Math.ceil(remaining)) });
+    } catch (e) {
+      if (e.code === 'EK_GH_TIMEOUT') throw new Error('更新后确认超时：PR 查询在剩余预算内没有返回');
+      throw e;
+    }
+    if (now() > deadline) throw new Error('更新后确认超时：最后一次查询在 60 秒上限之后才返回');
+    const view = JSON.parse(out);
     if (view.state !== 'OPEN') throw new Error(`PR #${pr} 不是打开状态（${view.state}）`);
     if (view.isDraft) throw new Error(draftHint(pr));
     if (!view.headRefOid) throw new Error('更新后读不到 PR 最终提交');
@@ -210,7 +220,7 @@ function updatedHead({ root, pr, gh, sleep, now, pollMs }, oldHead) {
       return view.headRefOid;
     }
     const left = deadline - now();
-    if (left <= 0) throw new Error('更新分支后等了 60 秒，PR 最终提交仍未变化');
+    if (left <= 0) throw new Error('更新后确认超时：更新分支后等了 60 秒，PR 最终提交仍未变化');
     sleep(Math.min(left, pollMs));
   }
 }

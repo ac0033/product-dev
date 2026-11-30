@@ -303,3 +303,17 @@ for (const command of ['run --register', 'register']) {
     assert.equal(cli.calls.filter((c) => c.args[1] === 'view' && c.locks.includes('pr-7')).length, 1);
   });
 }
+
+test('外部 run --register --wait-ci 报告保存后配置不可读时退出非零、不登记并提示补登命令', () => {
+  const { root, head, dir, env } = externalFixture();
+  const out = path.join(dir, 'run');
+  const resultDir = path.join(out, 'result');
+  const report = path.join(resultDir, 'review.json');
+  const cli = ciCli(root, 'external-review', [...runArgs, '--wait-ci', '--out-dir', out],
+    [ciView(head, [pendingCheck])], { env: { ...env, EK_TEST_BREAK_CONFIG_ON: resultDir } });
+  assert.equal(cli.status, 1, cli.message);
+  assert.ok(fs.existsSync(report), '报告应已保留在运行目录');
+  assert.equal(fs.existsSync(record(root)), false, '配置不可读时不应写登记记录');
+  assert.match(cli.message, /等待 CI 前校验失败/);
+  assert.ok(cli.message.includes('register --run-dir "' + out + '"'), cli.message);
+});
