@@ -25,9 +25,12 @@ function fileName(value, root) {
 
 function owningFile(attrs, suite, root) {
   if (attrs.file || suite.file) return fileName(attrs.file || suite.file, root);
-  // pytest 的 classname 是点分模块名，类方法用例后面还带测试类名（tests.test_a.TestA）：从整串开始逐段去掉末尾，找到存在的模块文件
+  // pytest 的 classname 是点分模块名，类方法用例后面还带测试类名（tests.test_a.TestA，嵌套类再往后接）：
+  // 除整串外，只再试去掉末尾首字母大写的类名段之后的模块路径，不随意截短，免得记到无关的同名前缀文件上
   const parts = attrs.classname ? attrs.classname.split('.') : [];
-  const pythonFiles = parts.map((_, i) => parts.slice(0, parts.length - i).join('/') + '.py');
+  let end = parts.length;
+  while (end > 1 && /^[A-Z]/.test(parts[end - 1])) end--;
+  const pythonFiles = (end < parts.length ? [parts.length, end] : [parts.length]).filter((n) => n > 0).map((n) => parts.slice(0, n).join('/') + '.py');
   for (const guess of [suite.name, attrs.classname, ...pythonFiles]) {
     if (!guess) continue;
     const rel = fileName(guess, root);
@@ -331,48 +334,96 @@ export function formatReport(report) {
   return lines.join('\n');
 }
 
+/** 报告的“有没有被改过”的标记：修改时间（纳秒）、大小和文件编号。 */
+const signature = (stat) => `${stat.mtimeNs}:${stat.size}:${stat.ino}`;
+
+/** 与 glob 或字面路径匹配的候选报告（绝对路径，已排序）；glob 本身出错记进 errors。 */
+function reportCandidates(root, patterns) {
+  const found = new Set();
+  const errors = [];
+  for (const pattern of patterns) {
+    const normalized = pattern.replaceAll('\\', '/');
+    let candidates;
+    try { candidates = /[*?[\]{}]|[!+@]\(/.test(normalized) ? fs.globSync(normalized, { cwd: root }) : [normalized]; } catch (error) {
+      errors.push({ path: normalized, error: error.code ?? error.message });
+      continue;
+    }
+    for (const candidate of candidates) found.add(path.resolve(root, candidate));
+  }
+  return { files: [...found].sort(), errors };
+}
+
+/** 命令运行前各候选报告的标记（闸门在每个测试命令前取一份，命令后只收标记变了的）；读不出的候选不记。 */
+export function snapshotReports(root, patterns) {
+  const marks = new Map();
+  for (const file of reportCandidates(root, patterns).files) {
+    try {
+      const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+      if (stat?.isFile()) marks.set(file, signature(stat));
+    } catch { /* 读不出的候选不记，命令后照常处理 */ }
+  }
+  return marks;
+}
+
+/** 仓库根到文件的每一级目录和文件本身都不是符号链接或联接（lstat 不跟随链接）。 */
+function linkFree(realRoot, root, file) {
+  const parts = path.relative(path.resolve(root), file).split(path.sep).filter(Boolean);
+  let current = realRoot;
+  for (const part of parts) {
+    current = path.join(current, part);
+    if (fs.lstatSync(current).isSymbolicLink()) return false;
+  }
+  return true;
+}
+
 /**
- * 收集与 glob 或字面路径匹配的 JUnit 文件。闸门可用 startedAt 排除旧报告。confine 为 true（报告路径来自项目配置）时，
- * 只收真实路径在仓库根之内的文件（不跟着符号链接读到仓库外）；命令行显式给的 --junit 不受此限。
- * 返回 [{ path, text }]；匹配到但读不出的返回 { path, error }（错误码），读的过程中消失的文件当作没找到。
- * 每个候选单独处理：先打开，再对已打开的文件描述符核对（普通文件、修改时间、与真实路径上的是同一个文件），读的就是核对过的那个文件；
+ * 已打开的描述符是否确在仓库根之内。Linux 上由内核给出描述符对应的真实路径（不再经路径解析，没有检查与使用之间的空隙）；
+ * 没有这个机制的平台只能尽力而为：仓库内各级路径都不是链接，且描述符与仓库内同一路径上的文件是同一个文件，
+ * 对路径的核对前后各做一次（链接在两次之间换进换出的窗口比单次检查小，但不能完全排除）。
+ */
+function descriptorInside(fd, stat, { realRoot, root, file, inside }) {
+  if (process.platform === 'linux') {
+    let real;
+    try { real = fs.readlinkSync(`/proc/self/fd/${fd}`); } catch { real = null; }
+    if (real !== null) return !real.endsWith(' (deleted)') && inside(real);
+  }
+  const rel = path.relative(path.resolve(root), file);
+  const same = () => {
+    const there = fs.lstatSync(path.join(realRoot, rel), { bigint: true });
+    return there.dev === stat.dev && there.ino === stat.ino;
+  };
+  return linkFree(realRoot, root, file) && same() && linkFree(realRoot, root, file);
+}
+
+/**
+ * 收集与 glob 或字面路径匹配的 JUnit 文件。闸门可用 startedAt 排除旧报告，或用 before（snapshotReports 的结果）只收标记变了的。
+ * confine 为 true（报告路径来自项目配置）时，只收真实路径在仓库根之内的文件（不跟着符号链接读到仓库外）；
+ * 命令行显式给的 --junit 不受此限。返回 [{ path, text }]；匹配到但读不出的返回 { path, error }（错误码），读的过程中消失的文件当作没找到。
+ * 每个候选单独处理：先打开（非阻塞，不会卡在没有写入端的管道上），再对已打开的文件描述符核对（普通文件、范围），读的就是核对过的那个文件；
  * 单个候选出错只单列它，不放弃整批。
  */
-export function readReports(root, patterns, startedAt = -Infinity, { confine = false } = {}) {
-  const found = new Set();
+export function readReports(root, patterns, startedAt = -Infinity, { confine = false, before = null } = {}) {
   const realRoot = confine ? fs.realpathSync(root) : null;
   const inside = (file) => {
     const rel = path.relative(realRoot, file);
     return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
   };
-  const out = [];
-  const fail = (file, error) => out.push({ path: file, error: error.code ?? error.message });
-  for (const pattern of patterns) {
-    const normalized = pattern.replaceAll('\\', '/');
-    let candidates;
-    try { candidates = /[*?[\]{}]|[!+@]\(/.test(normalized) ? fs.globSync(normalized, { cwd: root }) : [normalized]; } catch (error) {
-      fail(normalized, error);
-      continue;
-    }
-    for (const candidate of candidates) found.add(path.resolve(root, candidate));
-  }
-  for (const file of [...found].sort()) {
+  const { files, errors } = reportCandidates(root, patterns);
+  const out = [...errors];
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
+  for (const file of files) {
     let fd = null;
     try {
-      // 先看一眼是不是普通文件：不去打开管道之类的特殊文件（打开可能阻塞）；真正读的是下面打开后核对过的那个
+      // 先看一眼是不是普通文件，省得去打开明显不是的；真正读的是下面打开后核对过的那个
       if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) continue;
-      fd = fs.openSync(file, 'r');
+      fd = fs.openSync(file, flags);
       const stat = fs.fstatSync(fd, { bigint: true });
       if (!stat.isFile() || Number(stat.mtimeMs) < startedAt) continue;
-      if (confine) {
-        // 打开之后再核对：真实路径在仓库内，且那里的文件就是已打开的这个（检查与打开之间被换掉的路径过不了这一关）
-        const real = fs.realpathSync(file);
-        const there = fs.statSync(real, { bigint: true });
-        if (!inside(real) || there.dev !== stat.dev || there.ino !== stat.ino) continue;
-      }
+      if (before && before.get(file) === signature(stat)) continue;
+      if (confine && !descriptorInside(fd, stat, { realRoot, root, file, inside })) continue;
       out.push({ path: file, text: fs.readFileSync(fd, 'utf8') });
     } catch (error) {
-      if (error.code !== 'ENOENT' && error.code !== 'EISDIR') fail(file, error);
+      if (error.code !== 'ENOENT' && error.code !== 'EISDIR') out.push({ path: file, error: error.code ?? error.message });
     } finally {
       if (fd !== null) try { fs.closeSync(fd); } catch { /* 关闭失败不影响已读到的内容 */ }
     }
@@ -380,9 +431,14 @@ export function readReports(root, patterns, startedAt = -Infinity, { confine = f
   return out.sort((a, b) => a.path.localeCompare(b.path));
 }
 
-/** 采集配置的 testReports 里 startedAt 之后写出的报告（闸门在每个测试命令结束时调用）。 */
-export function collectReports(root, config, startedAt) {
-  return readReports(root, config.testReports, startedAt, { confine: true });
+/** 命令运行前取一份配置的 testReports 标记（闸门在每个测试命令前调用）。 */
+export function snapshotConfiguredReports(root, config) {
+  return snapshotReports(root, config.testReports);
+}
+
+/** 采集这条命令运行期间新写出或改写的报告（标记与 before 不同的；闸门在每个测试命令结束时调用）。 */
+export function collectReports(root, config, before) {
+  return readReports(root, config.testReports, -Infinity, { confine: true, before });
 }
 
 /**
@@ -417,7 +473,14 @@ export function recordTests({ root, config, patterns = config.testReports, start
  * 经目录链接访问同一个文件也得到同样的名字。
  */
 export function ledgerLockName(file) {
-  const abs = path.resolve(file);
+  // 文件本身是符号链接（含指向尚不存在的目标）时先跟到链接的目标：追加写会跟随链接，锁要锁在写入真正落到的文件上
+  let abs = path.resolve(file);
+  for (let hops = 0; hops < 40; hops++) {
+    let link = null;
+    try { if (fs.lstatSync(abs).isSymbolicLink()) link = fs.readlinkSync(abs); } catch { break; }
+    if (link === null) break;
+    abs = path.resolve(path.dirname(abs), link);
+  }
   const rest = [];
   let current = abs;
   let real = null;

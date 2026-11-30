@@ -1046,3 +1046,26 @@ test('F12 待推送历史里有 fixedIn 带重复路径的 0.10.0 旧格式行�
   assert.ok(msgOf(w).includes(legacyCommit.slice(0, 12)), msgOf(w));
   assert.ok(!msgOf(w).includes('带重复路径的原文'));
 });
+
+test('F18 申报各代的清理：写风险登记失败时不清；读不出、解析不了的各代永远保留；成功后只清确认针对别的轮次的（第 1 轮复审 H2）', async () => {
+  const { root } = midRounds();
+  const { head } = await fixAndRecord(root, 3);
+  const unreadable = path.join(prDir(root), 'risks.g0123456789abcdef.json');
+  const stale = path.join(prDir(root), 'risks.gfedcba9876543210.json');
+  fs.writeFileSync(unreadable, '{ 不是 JSON');
+  fs.writeFileSync(stale, JSON.stringify({ pr: '7', failHead: 'f'.repeat(40), round: 9, entries: [] }));
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (String(to).endsWith('review-risks.jsonl')) throw Object.assign(new Error('注入的风险登记写入失败（测试）'), { code: 'EIO' });
+    return rename(from, to);
+  };
+  let failed;
+  try { failed = await writeRisks(root, head).catch((e) => ({ ok: false, message: e.message })); } finally { fs.renameSync = rename; }
+  assert.equal(failed.ok, false);
+  assert.ok(fs.existsSync(stale), '风险登记没换成就不清理任何一代');
+  assert.ok(fs.existsSync(unreadable));
+  must(await closeRound(root, head));
+  must(await writeRisks(root, head));
+  assert.ok(fs.existsSync(unreadable), '读不出的一代保留');
+  assert.equal(fs.existsSync(stale), false, '确认针对别的失败提交与轮次的才清掉');
+});

@@ -894,3 +894,77 @@ test('F6 pytest 类方法用例（classname 含测试类名、没有 file 属性
   assert.deepEqual(r.files.map((f) => f.file), ['tests/test_a.py']);
   assert.deepEqual(parseJUnit(pytestXml('tests.test_missing.TestA'), { root }).files.map((f) => f.file), ['（未知文件）']);
 });
+
+// ---------- 0.11.0 复审问题的回归：第 1 轮复审 ----------
+
+test('F13 readReports 打开之后、核对之前报告目录被换成指向仓库外的链接：不读仓库外的内容', async () => {
+  const { readReports } = await lib();
+  const root = repoWithTests();
+  fs.mkdirSync(path.join(root, 'reports'), { recursive: true });
+  write(root, 'reports/a.xml', junit(tc('tests/a.test.mjs')));
+  const outside = junitDir({ 'a.xml': '<!-- OUTSIDE-MARKER --><testsuites/>' });
+  const realFstat = fs.fstatSync;
+  let swapped = false;
+  // 打开的是仓库里的报告；第一次对描述符取状态时把目录换成链接，再让核对去看换过之后的路径
+  fs.fstatSync = (fd, ...rest) => {
+    const stat = realFstat(fd, ...rest);
+    if (!swapped) {
+      swapped = true;
+      fs.renameSync(path.join(root, 'reports'), path.join(root, 'reports-old'));
+      fs.symlinkSync(outside, path.join(root, 'reports'), 'junction');
+    }
+    return stat;
+  };
+  let out;
+  try { out = readReports(root, ['reports/*.xml'], -Infinity, { confine: true }); } finally { fs.fstatSync = realFstat; }
+  assert.ok(swapped);
+  assert.ok(!out.some((r) => String(r.text ?? '').includes('OUTSIDE-MARKER')), JSON.stringify(out));
+});
+
+test('F14 ledgerLockName：文件本身是指向尚不存在目标的符号链接时，锁名按链接的目标算', async (t) => {
+  const { ledgerLockName } = await lib();
+  const dir = tmpDir('ekit-f14-');
+  const real = path.join(dir, 'target.jsonl');
+  const link = path.join(dir, 'alias.jsonl');
+  try {
+    fs.symlinkSync(real, link, 'file');
+  } catch (error) {
+    t.skip(`此平台建不了符号链接：${error.code}`);
+    return;
+  }
+  assert.equal(fs.existsSync(real), false);
+  assert.equal(ledgerLockName(link), ledgerLockName(real));
+});
+
+test('F15 pytest 类名只按“整串”或“去掉末尾类名段”两种写法找模块：真实模块不存在时，不因较短的前缀恰好是别的 Python 文件而记到它头上', async () => {
+  const { parseJUnit } = await lib();
+  const root = repoWithTests();
+  write(root, 'tests.py', '# 与模块无关的同名前缀文件\n');
+  commitAll(root, 'prefix file');
+  assert.deepEqual(parseJUnit(pytestXml('tests.test_missing.TestA'), { root }).files.map((f) => f.file), ['（未知文件）']);
+  assert.deepEqual(parseJUnit(pytestXml('tests.test_a.TestA.Inner'), { root }).files.map((f) => f.file), ['tests/test_a.py'], '嵌套类也能去掉');
+});
+
+test('F16 readReports 候选在检查后变成没有写入端的管道：不阻塞，同批正常报告照常返回', { skip: process.platform === 'win32' && '没有 FIFO' }, () => {
+  const root = repoWithTests();
+  fs.mkdirSync(path.join(root, 'reports'), { recursive: true });
+  write(root, 'reports/a.xml', junit(tc('tests/a.test.mjs')));
+  write(root, 'reports/b.xml', junit(tc('tests/b.test.mjs')));
+  const mod = new URL('../gate/test-ledger.mjs', import.meta.url).href;
+  const script = path.join(tmpDir('ekit-f16-'), 'fifo.mjs');
+  fs.writeFileSync(script, [
+    "import fs from 'node:fs';",
+    "import { spawnSync } from 'node:child_process';",
+    'import { readReports } from ' + JSON.stringify(mod) + ';',
+    'const open = fs.openSync;',
+    'let swapped = false;',
+    "fs.openSync = (p, ...rest) => { if (!swapped && String(p).endsWith('a.xml')) { swapped = true; fs.rmSync(p); spawnSync('mkfifo', [p]); } return open(p, ...rest); };",
+    "const out = readReports(process.argv[2], ['reports/*.xml'], -Infinity, { confine: true });",
+    'console.log(JSON.stringify({ swapped, files: out.filter((r) => r.text).map((r) => r.path) }));',
+  ].join('\n'));
+  const r = spawnSync(process.execPath, [script, root], { encoding: 'utf8', timeout: 20000 });
+  assert.equal(r.status, 0, `卡住或出错：${r.error?.message ?? r.stderr}`);
+  const got = JSON.parse(r.stdout);
+  assert.ok(got.swapped);
+  assert.deepEqual(got.files.map((p) => path.basename(p)), ['b.xml']);
+});

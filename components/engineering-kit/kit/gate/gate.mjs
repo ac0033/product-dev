@@ -26,7 +26,7 @@ import path from 'node:path';
 import { checkAssertions, testCaseHintMessages } from './check-assertions.mjs';
 import { checkComments } from './check-comments.mjs';
 import { checkTestFirst } from './check-test-first.mjs';
-import { collectReports, recordTests } from './test-ledger.mjs';
+import { collectReports, recordTests, snapshotConfiguredReports } from './test-ledger.mjs';
 import {
   ALWAYS_IN_SCOPE,
   DEPENDENCY_FILES,
@@ -158,19 +158,24 @@ function runCommands(root, config, commands) {
   let log = '';
   const batches = [];
   for (const { name, command } of commands) {
-    const startedAt = Date.now();
+    const before = snapshot(root, config);
     const r = spawnSync(command, { cwd: root, shell: true, encoding: 'utf8', env, maxBuffer: 256 * 1024 * 1024 });
     if (name) log += `== 分组 ${name}：${command} ==\n`;
     log += `${r.stdout || ''}${r.stderr || ''}`;
-    batches.push({ exitCode: r.status, reports: collect(root, config, startedAt) });
+    batches.push({ exitCode: r.status, reports: collect(root, config, before) });
     if (r.status !== 0) return { status: r.status, log, batches };
   }
   return { status: 0, log, batches };
 }
 
-/** 采集这条命令写出的报告；采集出错不影响测试结论（台账降级为命令级记录）。 */
-function collect(root, config, startedAt) {
-  try { return collectReports(root, config, startedAt); } catch (error) { return [{ path: '（采集报告）', error: error.code ?? error.message }]; }
+/** 命令运行前报告的标记；取不到时按没有处理（命令后所有匹配的报告都算这条命令的）。 */
+function snapshot(root, config) {
+  try { return snapshotConfiguredReports(root, config); } catch { return new Map(); }
+}
+
+/** 采集这条命令运行期间新写出或改写的报告（与命令前标记不同的）；采集出错不影响测试结论（台账降级为命令级记录）。 */
+function collect(root, config, before) {
+  try { return collectReports(root, config, before); } catch (error) { return [{ path: '（采集报告）', error: error.code ?? error.message }]; }
 }
 
 /**
