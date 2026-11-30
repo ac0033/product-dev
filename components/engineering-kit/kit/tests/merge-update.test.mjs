@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import * as gate from '../gate/merge.mjs';
-import { withLock } from '../gate/lib.mjs';
+import { git as runGit, withLock } from '../gate/lib.mjs';
 import { recordReview } from '../gate/review.mjs';
 import { ciCli, ciClock, ciGh, ciPrRepo, ciReviewOptions, ciView, commitAll, git,
   greenCheck, heldLocks, pendingCheck, tmpDir, write } from './helpers.mjs';
@@ -339,4 +339,59 @@ test('C-M4：读取后出现新推送，更新请求保留远端的新头', asyn
   assert.equal(requests, 1);
   assert.equal(revision(remote, 'refs/pull/7/head'), heads[1]);
   assert.ok(gh.calls.every((args) => args[1] !== 'merge'));
+});
+
+test('R2 C-M1：队列入口和更新前核对仓库，兼容本地远端和旧 PR 响应', async () => {
+  const { root, remote, bases, head } = await remoteRepo(1);
+  const url = 'https://github.com/Team/Project/pull/7';
+  const other = 'https://github.com/another/project/pull/7';
+  // 只注入远端地址的读取，所有 fetch 始终访问同一个临时 bare 仓库。
+  const localFetch = (remoteUrl) => (cwd, args) => args.join(' ') === 'remote get-url origin'
+    ? { ok: true, out: remoteUrl } : runGit(cwd, args);
+  for (const [remoteUrl, prUrl, ok] of [
+    ['https://github.com/team/project.git', url, true],
+    ['ssh://git@GITHUB.COM/TEAM/Project.git', other, false],
+    ['git@github.com:team/PROJECT.git', other, false],
+    [remote, url, true],
+    ['git@github.com:team/project.git', undefined, true],
+  ]) {
+    const gh = ciGh(ciView(head, [greenCheck], { url: prUrl }), { merge: () => success });
+    const result = gate.mergeWithUpdate({ root, pr: '7', gh, git: localFetch(remoteUrl) });
+    assert.equal(result.ok, ok, result.problems.join(' '));
+    assert.equal(gh.calls.some((args) => args[1] === 'merge'), ok);
+    if (!ok) assert.match(result.problems.join(' '), /PR 属于 another\/project，抓取的远端指向 team\/project，不经队列合并/i);
+  }
+  git(remote, ['update-ref', 'refs/heads/main', bases[1]]);
+  let reads = 0;
+  const gh = ciGh(() => ciView(head, [greenCheck], { url: reads++ ? other : url }));
+  const result = gate.mergeWithUpdate({ root, pr: '7', gh, git: localFetch('https://github.com/team/project.git') });
+  assert.equal(result.ok, false);
+  assert.match(result.problems.join(' '), /PR 属于 another\/project/i);
+  assert.ok(gh.calls.every((args) => args[1] === 'view'));
+});
+
+test('R2 C-M1：等 CI 后同一提交改投其他分支，锁内拒绝且不发合并请求', async () => {
+  const { root, head } = await remoteRepo(0);
+  const gh = ciGh(() => ciView(head, [greenCheck], {
+    baseRefName: heldLocks(root).includes('pr-7') ? 'release' : 'main',
+  }), { merge: () => success });
+  const result = gate.mergeWithUpdate({ root, pr: '7', gh });
+  assert.equal(result.ok, false);
+  assert.match(result.problems.join(' '), /目标分支已变为 release，与队列核对的 main 不一致/);
+  assert.ok(gh.calls.every((args) => args[1] !== 'merge'));
+});
+
+test('R2 C-M2：队列首个 CI 查询超时后释放锁，可再次取得', async () => {
+  const { root, head } = await remoteRepo(0);
+  const view = ciGh(ciView(head), { merge: () => success });
+  let reads = 0;
+  const gh = (args) => {
+    if (reads++ === 1) throw Object.assign(new Error('查询超时'), { code: 'EK_GH_TIMEOUT' });
+    return view(args);
+  };
+  const result = gate.mergeWithUpdate({ root, pr: '7', gh });
+  assert.equal(result.ok, false);
+  assert.match(result.problems.join(' '), /CI 查询在剩余预算内没有返回/);
+  assert.ok(view.calls.every((args) => args[1] !== 'merge'));
+  assert.equal(withLock(root, 'merge-queue', () => true), true);
 });

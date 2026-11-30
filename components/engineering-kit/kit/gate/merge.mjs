@@ -9,7 +9,8 @@
 // 按分档不做审查，只核对 PR 打开与 CI 全过。开启轮次收口时，普通双审未通过则在同一把 PR 锁内重新核对已登记的收口及当前提交。全部满足才执行
 // gh pr merge --match-head-commit（核对之后再有人推送，GitHub 会拒绝合并），默认 squash 并删除远端分支。
 // 任一项不满足就逐条列出原因、以 1 退出、不合并；gh 不存在或调用失败同样报错退出。
-// --wait-ci 在 PR 锁外等 CI；--update 核对 PR 目标分支、绑定预期头更新，持队列锁按每轮抓取的主干策略等 CI，最多三轮。
+// --wait-ci 在 PR 锁外等 CI；--update 核对抓取的仓库和目标分支、绑定预期头更新，按每轮抓取的主干策略等 CI，
+// 最多三轮；最终在 PR 锁内复核队列已确认的目标分支与提交。
 // 用法：node scripts/engineering/gate/merge.mjs <PR> [--method squash|merge|rebase] [--wait-ci[=分钟]] [--update]
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -74,9 +75,9 @@ function readPrRecord(root, pr, kind) {
  * 核对并合并 PR。返回 { ok, problems, notes, head, ci }：ok 为 true 表示已执行合并；notes 是放行时要写明的说明
  * （按用户决定接受风险放行、沿用只改文档之前的代码复审记录、本地判断不了是否只改文档的原因）；
  * ci 是 ciStatus 的结果，其中 passed（成功的检查）与 skipped（被放行的跳过或中性的非必需检查）由命令行分开报告。
- * 项目未启用 pr 流程、参数不合法、gh 失败时抛错；gh 可注入，测试用假的实现。
+ * expectBaseRef 是队列核对的目标分支，与 expectHead 一起在 PR 锁内复核。项目未启用 pr 流程、参数不合法、gh 失败时抛错。
  */
-export function mergePr({ root, pr, method = 'squash', gh = defaultGh, expectHead, baseTip }) {
+export function mergePr({ root, pr, method = 'squash', gh = defaultGh, expectHead, baseTip, expectBaseRef }) {
   // 排队后 PR 已包含刚抓取的主干，分叉点就是 baseTip；本地工作树的分叉点可能仍停在更新前。
   const config = (baseTip && configAtRev(root, baseTip)) || loadConfig(root);
   assertPolicy(config); // reviewFlow、reviewIgnore 取基准提交上的配置，取不到时不按工作区的值放行
@@ -85,12 +86,15 @@ export function mergePr({ root, pr, method = 'squash', gh = defaultGh, expectHea
   }
   if (!METHODS.includes(method)) throw new Error(`合并方式只能是 ${METHODS.join('、')}（当前 ${method}）`);
   const no = prNumber(pr);
-  return withPrLock(root, no, () => mergeLocked(root, no, gh, baseTip ? { ...config, base: baseTip } : config, method, expectHead));
+  return withPrLock(root, no, () => mergeLocked(root, no, gh, baseTip ? { ...config, base: baseTip } : config, method, expectHead, expectBaseRef));
 }
 
 /** 锁内读取并核对同一 PR 的最新登记，合并仍绑定核对过的提交。 */
-function mergeLocked(root, no, gh, config, method, expectHead) {
+function mergeLocked(root, no, gh, config, method, expectHead, expectBaseRef) {
   const st = readPr(root, no, gh, config.requiredChecks);
+  if (expectBaseRef !== undefined && st.baseRef !== expectBaseRef) {
+    return { ok: false, problems: [`PR 的目标分支已变为 ${st.baseRef ?? '（未知）'}，与队列核对的 ${expectBaseRef} 不一致`], head: st.head, ci: st.ci, notes: [] };
+  }
   if (expectHead && st.head !== expectHead) {
     return { ok: false, problems: [`最终提交已变化：等待的提交 ${expectHead.slice(0, 12)}，当前提交 ${st.head.slice(0, 12)}`], head: st.head, ci: st.ci, notes: [] };
   }
@@ -211,6 +215,21 @@ function updatedHead({ root, pr, gh, sleep, now, pollMs }, oldHead) {
   }
 }
 
+/** 从 GitHub PR 或远端地址取小写的 owner/repo，本地路径与其他主机返回 null。 */
+function githubRepo(address) {
+  if (!address) return null;
+  const scp = /^git@github\.com:(.+)$/i.exec(address);
+  let repoPath = scp?.[1];
+  if (!scp) {
+    if (!URL.canParse(address)) return null;
+    const url = new URL(address);
+    if (url.hostname.toLowerCase() !== 'github.com' || !['https:', 'ssh:'].includes(url.protocol)) return null;
+    repoPath = url.pathname.slice(1);
+  }
+  const match = /^([\w.-]+)\/([\w.-]+)(?:\/pull\/\d+)?\/?$/i.exec(repoPath);
+  return match ? `${match[1]}/${match[2].replace(/\.git$/i, '')}`.toLowerCase() : null;
+}
+
 /** 持合并队列锁时抓取两个私有引用，避免其他工作树的 fetch 覆盖比较依据；更新和等 CI 均不持 PR 锁。 */
 function mergeQueued(opts, config, notes) {
   const { root, pr, gh, minutes, method } = opts;
@@ -222,6 +241,10 @@ function mergeQueued(opts, config, notes) {
   const { remote, branch } = fetchTarget(root, config, run);
   const requireBase = (st) => {
     if (st.baseRef !== branch) throw new Error(`PR 的目标分支是 ${st.baseRef ?? '（未知）'}，与配置的基准分支 ${branch} 不一致，不经队列合并`);
+    const prRepo = githubRepo(st.url);
+    if (!prRepo) return;
+    const remoteRepo = githubRepo(run(['remote', 'get-url', remote]));
+    if (remoteRepo && prRepo !== remoteRepo) throw new Error(`PR 属于 ${prRepo}，抓取的远端指向 ${remoteRepo}，不经队列合并`);
   };
   requireBase(readPr(root, pr, gh));
   const ref = 'refs/engineering-gate/merge-queue/' + randomUUID();
@@ -252,13 +275,13 @@ function mergeQueued(opts, config, notes) {
       } else notes.push(`第 ${round} 轮已包含主干，无需更新，最终提交 ${tips.head.slice(0, 12)}`);
       const policy = configAtRev(root, tips.base) ?? config;
       const waited = waitForCi({ ...opts, minutes, requiredChecks: policy.requiredChecks, expectHead: tips.head });
-      if (!waited.ok) return { ok: false, problems: waited.lines, notes, head: waited.head, ci: waited.st.ci };
+      if (!waited.ok) return { ok: false, problems: waited.lines, notes, head: waited.head, ci: waited.st?.ci ?? null };
       requireBase(waited.st);
       notes.push(...waited.lines);
       const latest = fetchTips();
       requireHead(tips.head, latest.head);
       if (!latest.behind) {
-        const merged = mergePr({ root, pr, method, gh, expectHead: latest.head, baseTip: latest.base });
+        const merged = mergePr({ root, pr, method, gh, expectHead: latest.head, baseTip: latest.base, expectBaseRef: branch });
         notes.push(...merged.notes);
         return { ...merged, notes };
       }
@@ -302,7 +325,7 @@ function runMerge(root, args) {
   assertPolicy(config);
   if (config.reviewFlow !== 'pr') throw new Error('本项目未启用 pr 流程，不能等待 PR 合并');
   const waited = waitForCi({ root, pr, requiredChecks: config.requiredChecks, minutes: waitMinutes });
-  if (!waited.ok) return { ok: false, problems: waited.lines, notes: [], head: waited.head, ci: waited.st.ci };
+  if (!waited.ok) return { ok: false, problems: waited.lines, notes: [], head: waited.head, ci: waited.st?.ci ?? null };
   return mergePr({ root, pr, method, expectHead: waited.head });
 }
 

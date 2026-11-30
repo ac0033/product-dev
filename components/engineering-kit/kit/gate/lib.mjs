@@ -3,7 +3,8 @@
 // 测试与复审记录是不是针对这份内容、这个基准提交做的（绑定）。范围只有一个口径（gateScope）：
 // 配置、豁免表和套件脚本永远在范围内。判定依据不由被审分支决定，在 loadConfig 一处得出：基准分支设置（base）取默认主干上的配置，
 // 判定策略字段（含复审轮次、收口方式和风险登记路径，见 POLICY_KEYS）取基准提交上的配置。
-// 等 CI 时绑定最终提交，查询耗时计入上限；复审记录沿第一父链逐步验证，仅干净合入主干需要 git 计算合并树。
+// 基准跟踪引用按 fetch refspec 反推唯一的远端分支。等 CI 时绑定最终提交，按剩余预算限时查询。
+// 复审记录沿第一父链逐步验证，仅干净合入主干需要 git 计算合并树。
 // 锁、记录与计算合并树产生的对象都写在 git 目录里，
 // 不污染工作区。测试与推送前复审记录放在各工作树自己的 git 目录（互不覆盖）；全局锁与 PR 审查记录（pr 流程）
 // 放在 git 公共目录：同一仓库同时只跑一个闸门，PR 的复审与合并可以在不同工作树进行。
@@ -266,19 +267,41 @@ export function resolveBase(root, base) {
   throw new Error('无法自动识别基准分支（试过 origin/HEAD、origin/main、origin/master、main、master），请在 engineering.config.json 的 modules.gate.base 写明');
 }
 
-/** 把完整远端跟踪引用按已配置的最长远端名拆成 { remote, branch }。找不到对应远端或分支时抛错。 */
+/** 按 fetch refspec 的目标反推完整源引用。精确引用按字面匹配，通配映射保留星号匹配的整个片段。 */
+function sourceRef(spec, fullRef) {
+  const pair = /^\+?([^:]+):([^:]+)$/.exec(spec);
+  if (!pair) return null;
+  const [, source, target] = pair;
+  const parts = target.split('*');
+  if (parts.length === 1) return target === fullRef && !source.includes('*') ? source : null;
+  if (parts.length !== 2 || source.split('*').length !== 2) return null;
+  const [prefix, suffix] = parts;
+  if (!fullRef.startsWith(prefix) || !fullRef.endsWith(suffix) || fullRef.length < prefix.length + suffix.length) return null;
+  return source.replace('*', () => fullRef.slice(prefix.length, fullRef.length - suffix.length));
+}
+
+/** 从完整跟踪引用反查 { remote, branch }；未命中、命中多条或分支为 HEAD 时拒绝。 */
 export function splitRemoteRef(root, fullRef) {
-  const prefix = 'refs/remotes/';
-  if (!fullRef.startsWith(prefix)) throw new Error('不是完整的远端跟踪引用：' + fullRef);
-  const ref = fullRef.slice(prefix.length);
+  if (!fullRef.startsWith('refs/remotes/')) throw new Error('不是完整的远端跟踪引用：' + fullRef);
   const listed = git(root, ['remote']);
   if (!listed.ok) throw new Error('无法列出基准分支的远端：' + listed.err.trim());
-  const matches = listed.out.trim().split(/\r?\n/).filter((name) => name && ref.startsWith(name + '/'));
-  const remote = matches.sort((a, b) => b.length - a.length)[0];
-  if (!remote || ref.length === remote.length + 1) throw new Error('无法确定基准分支的远端或分支名：' + fullRef);
-  const branch = ref.slice(remote.length + 1);
-  if (branch === 'HEAD') throw new Error('无法确定远端 HEAD 指向的基准分支：' + fullRef);
-  return { remote, branch };
+  const matches = [];
+  for (const remote of listed.out.trim().split(/\r?\n/).filter(Boolean)) {
+    const specs = git(root, ['config', '--get-all', `remote.${remote}.fetch`]);
+    if (!specs.ok && specs.err) throw new Error(`无法读取远端 ${remote} 的 fetch refspec：${specs.err.trim()}`);
+    for (const spec of specs.out.trim().split(/\r?\n/)) {
+      const source = sourceRef(spec, fullRef);
+      if (source?.startsWith('refs/heads/') && source !== 'refs/heads/') {
+        matches.push({ remote, branch: source.slice('refs/heads/'.length) });
+      }
+    }
+  }
+  if (matches.length !== 1) {
+    const hits = matches.map(({ remote, branch }) => `${remote} → refs/heads/${branch}`).join('、');
+    throw new Error(`远端跟踪引用 ${fullRef} 命中的映射：${hits || '无'}。无法唯一确定，请在 modules.gate.base 写成 refs/heads 形式的分支名或修正 fetch refspec`);
+  }
+  if (matches[0].branch === 'HEAD') throw new Error('无法确定远端 HEAD 指向的基准分支：' + fullRef);
+  return matches[0];
 }
 
 /**
@@ -618,14 +641,15 @@ export function acquireLock(root, maxAgeMinutes = 90) {
   throw new Error('无法获取闸门锁');
 }
 
-/** 默认的 gh 调用：在仓库根运行 gh，返回 spawnSync 的结果。登记与合并都接受注入的实现，测试用假的 gh，不访问网络。 */
-export function defaultGh(args, cwd) {
-  return spawnSync('gh', args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+/** 在仓库根运行 gh，返回 spawnSync 的结果；传入 timeoutMs 时限制子进程用时。 */
+export function defaultGh(args, cwd, { timeoutMs } = {}) {
+  return spawnSync('gh', args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs });
 }
 
-/** 运行 gh 并返回标准输出；gh 不存在或返回非 0 时抛错（失败不放行）。 */
-export function runGh(gh, args, root) {
-  const r = gh(args, root);
+/** 透传调用选项并返回 gh 的标准输出；超时抛 EK_GH_TIMEOUT，其余失败报告原始原因。 */
+export function runGh(gh, args, root, opts) {
+  const r = gh(args, root, opts);
+  if (r?.error?.code === 'ETIMEDOUT') throw Object.assign(new Error(`gh ${args.slice(0, 2).join(' ')} 超时：子进程未在时限内返回`), { code: 'EK_GH_TIMEOUT' });
   if (!r || r.error || r.status !== 0) {
     const why = r?.error ? r.error.message : (r?.stderr || '').trim() || `退出码 ${r?.status}`;
     throw new Error(`gh ${args.slice(0, 2).join(' ')} 失败：${why}`);
@@ -713,10 +737,11 @@ export function ciStatus(checks, requiredChecks = []) {
 
 /**
  * 读取 PR 的状态、最终提交与 CI 结果（gh pr view；statusCheckRollup 是最终提交上的检查）。
- * requiredChecks 是生效的必需检查名（见 ciStatus）。返回 PR 状态、目标分支（缺失为 null）、草稿标记、最终提交、检查数量及 CI 判定；gh 失败或输出不合法时抛错。
+ * requiredChecks 是生效的必需检查名，opts 透传给 gh。返回状态、目标分支和 URL（缺失为 null）、草稿标记、最终提交、
+ * 检查数量及 CI 判定；gh 失败或输出不合法时抛错。
  */
-export function readPr(root, pr, gh, requiredChecks = []) {
-  const out = runGh(gh, ['pr', 'view', pr, '--json', 'state,headRefOid,statusCheckRollup,isDraft,baseRefName'], root);
+export function readPr(root, pr, gh, requiredChecks = [], opts) {
+  const out = runGh(gh, ['pr', 'view', pr, '--json', 'state,headRefOid,statusCheckRollup,isDraft,baseRefName,url'], root, opts);
   let j;
   try {
     j = JSON.parse(out);
@@ -725,7 +750,7 @@ export function readPr(root, pr, gh, requiredChecks = []) {
   }
   if (!j || !j.headRefOid) throw new Error('gh pr view 的输出缺少最终提交（headRefOid）');
   const ci = ciStatus(j.statusCheckRollup, requiredChecks);
-  return { state: j.state, baseRef: j.baseRefName ?? null, draft: j.isDraft === true, head: j.headRefOid, checkCount: j.statusCheckRollup?.length ?? 0, ciProblems: ci.problems, ci };
+  return { state: j.state, baseRef: j.baseRefName ?? null, url: j.url ?? null, draft: j.isDraft === true, head: j.headRefOid, checkCount: j.statusCheckRollup?.length ?? 0, ciProblems: ci.problems, ci };
 }
 
 /** PR 等待 CI 的默认分钟数。 */
@@ -749,19 +774,30 @@ export function draftHint(pr) {
   return `PR #${pr} 是草稿：先运行 gh pr ready ${pr}（草稿不跑 CI，转为可审阅时才开始跑）`;
 }
 
-/** 在 PR 锁外同步等待指定提交。返回最终读取的状态、停止原因和说明；gh 读取失败抛错。时钟可注入。 */
+/** 在 PR 锁外限时查询指定提交。返回最后读到的状态（首查超时为 null）、停止原因和说明；其他查询错误抛出。 */
 export function waitForCi({ root, pr, gh = defaultGh, requiredChecks, minutes = CI_WAIT_DEFAULT_MINUTES,
   expectHead, sleep = sleepMs, now = Date.now, pollMs = CI_POLL_MS, emptyGraceMs = CI_EMPTY_GRACE_MS,
   log = (line) => process.stderr.write(line + '\n') }) {
   const start = now();
   const limit = parseWaitCi(minutes) * 60000;
+  let st = null;
+  let waiting = '尚未取得检查状态';
+  const timeout = (message) => ({ ok: false, head: st?.head ?? expectHead ?? null, st, reason: 'timeout',
+    lines: [`等待 CI 超时：${message}。PR #${pr} 进行中：${waiting || '无'}`] });
   for (;;) {
-    const st = readPr(root, pr, gh, requiredChecks);
+    const remaining = limit - (now() - start);
+    if (remaining <= 0) return timeout('等待时间已到上限');
+    try {
+      st = readPr(root, pr, gh, requiredChecks, { timeoutMs: Math.max(1000, Math.ceil(remaining)) });
+    } catch (e) {
+      if (e.code === 'EK_GH_TIMEOUT') return timeout('CI 查询在剩余预算内没有返回');
+      throw e;
+    }
     const head = st.head;
     expectHead ??= head;
     const elapsed = now() - start;
     const empty = st.checkCount === 0;
-    const waiting = empty ? '尚无检查' : st.ci.pending.map((item) => item.label).join('、');
+    waiting = empty ? '尚无检查' : st.ci.pending.map((item) => item.label).join('、');
     const progress = `PR #${pr} 等待 CI 已用 ${Math.floor(elapsed / 1000)} 秒，进行中：${waiting || '无'}`;
     log(progress);
     const stop = (reason, lines) => ({ ok: false, head, st, reason, lines });
