@@ -1010,7 +1010,7 @@ function registerWhenReady(report, minutes) {
       assertPolicy(config);
       ({ requiredChecks } = config);
     } catch (error) {
-      return { ok: false, message: '等待 CI 前读取配置失败：' + error.message };
+      return { ok: false, message: '等待 CI 前校验失败：' + error.message };
     }
     try {
       const waited = waitForCi({ root, pr: no, gh, expectHead: headSha, minutes: waitMinutes, requiredChecks });

@@ -13,6 +13,7 @@
 //   （闸门核对的就是它）或已在基准分支里。受保护的基准分支禁止更新和删除，纯删除非分支引用直接放行。
 // 用法：node scripts/engineering/gate/verify.mjs
 //       node scripts/engineering/gate/verify.mjs --pre-push <远端名> <远端地址>   （由 pre-push 钩子调用，stdin 为推送的引用）
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { baseProtected } from './config.mjs';
 import { checkAssertions } from './check-assertions.mjs';
@@ -148,9 +149,16 @@ function basePushRef(root, base) {
   if (full.startsWith('refs/heads/')) return full;
   if (full.startsWith('refs/remotes/')) {
     for (let i = 0; i < 5; i++) {
-      const sym = git(root, ['symbolic-ref', '--quiet', full]);
-      if (!sym.ok) return 'refs/heads/' + splitRemoteRef(root, full).branch;
-      full = sym.out.trim();
+      const sym = spawnSync('git', ['-c', 'core.quotepath=off', 'symbolic-ref', '--quiet', full], { cwd: root, encoding: 'utf8' });
+      // --quiet 下仅退出码 1 且无错误输出表示不是符号引用；其余失败均按解析出错拒绝放行。
+      if (!sym.error && sym.status === 1 && !(sym.stderr || '').trim()) {
+        return 'refs/heads/' + splitRemoteRef(root, full).branch;
+      }
+      if (sym.error || sym.status !== 0 || (sym.stderr || '').trim()) {
+        const detail = sym.error?.message || (sym.stderr || '').trim() || `git 未正常退出（退出码 ${sym.status}）`;
+        throw new Error(`无法确定基准分支 ${base} 的推送目标：${detail}`);
+      }
+      full = (sym.stdout || '').trim();
     }
     throw new Error(`无法确定基准分支 ${base} 的推送目标：符号引用嵌套过深`);
   }

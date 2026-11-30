@@ -1,5 +1,7 @@
 // 基准分支保护取已提交的策略，并按一次推送的远端目标逐项判定。
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { test } from 'node:test';
 import { toProfile } from '../gate/config.mjs';
 import { splitRemoteRef } from '../gate/lib.mjs';
@@ -245,4 +247,38 @@ test('基准分支拦截指引按生效的 reviewFlow 区分 merge.mjs 与项目
   blocked(verifyPush({ root: prRoot, stdin: update(prRoot) }), 'main', /protectBase 已开启/, 'pr');
   const prePushRoot = repo({ reviewFlow: 'pre-push', protectBase: true });
   blocked(verifyPush({ root: prePushRoot, stdin: update(prePushRoot) }), 'main', /protectBase 已开启/, 'pre-push');
+});
+
+test('symbolic-ref 正常非符号引用（退出码 1）仍正确映射，非 1 异常时拒绝整批分支推送', () => {
+  const base = 'refs/remotes/origin/main';
+  const root = repo({ reviewFlow: 'pr', base });
+  git(root, ['remote', 'add', 'origin', '.']);
+  git(root, ['update-ref', base, 'main']);
+  blocked(verifyPush({ root, stdin: update(root, 'refs/heads/main') }), 'main', /复审流程为 pr/);
+  allowed(verifyPush({ root, stdin: update(root, 'refs/heads/topic') }));
+  const originalSpawn = childProcess.spawnSync;
+  let intercepted = 0;
+  try {
+    childProcess.spawnSync = (cmd, args, opts) => {
+      if (cmd === 'git' && Array.isArray(args) && args.includes('symbolic-ref')) {
+        intercepted++;
+        return { status: 128, stdout: '', stderr: 'fatal: bad ref refs/remotes/origin/main\n' };
+      }
+      return originalSpawn(cmd, args, opts);
+    };
+    syncBuiltinESMExports();
+    for (const stdin of [
+      update(root, 'refs/heads/topic') + deletion(root, 'refs/heads/old'),
+      deletion(root, 'refs/heads/old'),
+    ]) {
+      assert.throws(
+        () => verifyPush({ root, stdin }),
+        (err) => err.message.includes('无法确定基准分支') && err.message.includes('fatal: bad ref refs/remotes/origin/main'),
+      );
+    }
+  } finally {
+    childProcess.spawnSync = originalSpawn;
+    syncBuiltinESMExports();
+  }
+  assert.ok(intercepted >= 2, '确实拦截到 symbolic-ref 调用');
 });

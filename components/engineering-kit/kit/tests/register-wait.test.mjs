@@ -314,6 +314,6 @@ test('外部 run --register --wait-ci 报告保存后配置不可读时退出非
   assert.equal(cli.status, 1, cli.message);
   assert.ok(fs.existsSync(report), '报告应已保留在运行目录');
   assert.equal(fs.existsSync(record(root)), false, '配置不可读时不应写登记记录');
-  assert.match(cli.message, /等待 CI 前读取配置失败/);
+  assert.match(cli.message, /等待 CI 前校验失败/);
   assert.ok(cli.message.includes('register --run-dir "' + out + '"'), cli.message);
 });
