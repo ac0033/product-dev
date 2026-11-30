@@ -447,3 +447,20 @@ test('生成的 ci-gate 仅在 main-skip 的 skip 为 true 时引用 REASON，�
   assert.match(gate, /^\s*SKIP:\s*\$\{\{\s*needs\.changes\.outputs\.skip\s*\}\}\s*$/m);
   assert.match(gate, /elif \[ "\$SKIP" = true \] && \[ -n "\$REASON" \]; then\n\s+echo "测试已跳过：\$REASON"\n\s+else\n\s+echo "只改免审文档：测试已跳过"/);
 });
+
+test('生成的 ci.yml：main-skip 不跳过时回退到 diff 判定，串联 test 启动条件与 ci-gate 分支', () => {
+  const wf = renderCiWorkflow(WF);
+  const changes = workflowBlock(wf, 2, 'changes');
+  const outputs = workflowBlock(changes, 4, 'outputs');
+  assert.match(outputs, /^\s*code:\s*\$\{\{\s*steps\.skip\.outputs\.skip == 'true' && 'false' \|\| steps\.diff\.outputs\.code\s*\}\}\s*$/m);
+  const testJob = workflowBlock(wf, 2, 'test');
+  assert.match(testJob, /^\s*needs:\s*changes\s*$/m);
+  assert.match(testJob, /^\s*if:\s*needs\.changes\.outputs\.code == 'true'\s*$/m);
+  const gate = workflowBlock(wf, 2, 'ci-gate');
+  assert.match(gate, /^\s*TEST:\s*\$\{\{\s*needs\.test\.result\s*\}\}\s*$/m);
+  assert.match(gate, /^\s*CODE:\s*\$\{\{\s*needs\.changes\.outputs\.code\s*\}\}\s*$/m);
+  assert.match(
+    gate,
+    /if \[ "\$CODE" = true \]; then\n\s+\[ "\$TEST" = success \] \|\| \{ echo "test: \$TEST"; exit 1; \}\n\s+elif \[ "\$SKIP" = true \] && \[ -n "\$REASON" \]; then\n\s+echo "测试已跳过：\$REASON"\n\s+else\n\s+echo "只改免审文档：测试已跳过"\n\s+fi/,
+  );
+});

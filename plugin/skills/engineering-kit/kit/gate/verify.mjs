@@ -150,8 +150,13 @@ function basePushRef(root, base) {
   if (full.startsWith('refs/remotes/')) {
     for (let i = 0; i < 5; i++) {
       const sym = spawnSync('git', ['-c', 'core.quotepath=off', 'symbolic-ref', '--quiet', full], { cwd: root, encoding: 'utf8' });
-      // --quiet 下仅退出码 1 且无错误输出表示不是符号引用；其余失败均按解析出错拒绝放行。
+      // --quiet 下退出码 1 且无错误输出表示不是符号引用，也可能是引用刚被并发删除：再核实引用仍在，否则拒绝放行。
       if (!sym.error && sym.status === 1 && !(sym.stderr || '').trim()) {
+        const exists = spawnSync('git', ['-c', 'core.quotepath=off', 'rev-parse', '--verify', '--quiet', full], { cwd: root, encoding: 'utf8' });
+        if (exists.error || exists.status !== 0 || (exists.stderr || '').trim()) {
+          const detail = exists.error?.message || (exists.stderr || '').trim() || `引用 ${full} 在两次查询之间消失或已不可读`;
+          throw new Error(`无法确定基准分支 ${base} 的推送目标：${detail}`);
+        }
         return 'refs/heads/' + splitRemoteRef(root, full).branch;
       }
       if (sym.error || sym.status !== 0 || (sym.stderr || '').trim()) {

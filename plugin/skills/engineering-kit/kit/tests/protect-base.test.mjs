@@ -282,3 +282,38 @@ test('symbolic-ref 正常非符号引用（退出码 1）仍正确映射，非 1
   }
   assert.ok(intercepted >= 2, '确实拦截到 symbolic-ref 调用');
 });
+
+test('symbolic-ref 静默退出 1 但引用已被并发删除时，拒绝整批分支推送（含混合更新与纯删除）', () => {
+  const base = 'refs/remotes/origin/main';
+  for (const makeStdin of [
+    (root) => update(root, 'refs/heads/topic') + deletion(root, 'refs/heads/old'),
+    (root) => deletion(root, 'refs/heads/old'),
+  ]) {
+    const root = repo({ reviewFlow: 'pr', base });
+    git(root, ['remote', 'add', 'origin', '.']);
+    git(root, ['update-ref', base, 'main']);
+    const stdin = makeStdin(root);
+    const originalSpawn = childProcess.spawnSync;
+    let deletedOnSymbolic = 0;
+    try {
+      childProcess.spawnSync = (cmd, args, opts) => {
+        if (cmd === 'git' && Array.isArray(args) && args.includes('symbolic-ref')) {
+          deletedOnSymbolic++;
+          const del = originalSpawn('git', ['update-ref', '-d', base], { cwd: root, encoding: 'utf8' });
+          assert.equal(del.status, 0, del.stderr);
+          return { status: 1, stdout: '', stderr: '' };
+        }
+        return originalSpawn(cmd, args, opts);
+      };
+      syncBuiltinESMExports();
+      assert.throws(
+        () => verifyPush({ root, stdin }),
+        (err) => err.message.includes('无法确定基准分支') && /消失|不可读/.test(err.message),
+      );
+    } finally {
+      childProcess.spawnSync = originalSpawn;
+      syncBuiltinESMExports();
+    }
+    assert.equal(deletedOnSymbolic, 1);
+  }
+});
