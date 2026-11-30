@@ -559,7 +559,8 @@ function saveDeclaredFixedIn(root, no, latest, entries) {
     for (const old of declarationFiles(root, no)) {
       if (path.basename(old) === 'risks.json') continue;
       const record = readDeclaration(old);
-      const known = typeof record?.failHead === 'string' && Number.isInteger(record.round);
+      // 与 declaredFixedIn 同一套结构要求：结构不全的（缺 entries 等）读取端不认，也不当成“确认过期”删掉
+      const known = typeof record?.failHead === 'string' && Number.isInteger(record.round) && Array.isArray(record.entries);
       if (known && (record.failHead !== latest.head || record.round !== latest.index)) fs.rmSync(old, { force: true });
     }
   };

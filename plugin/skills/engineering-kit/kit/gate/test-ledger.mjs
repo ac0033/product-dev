@@ -10,7 +10,8 @@ import { normalizeConfig } from './config.mjs';
 import { CONFIG_FILE, diffNames, git, gitCommonDir, headInfo, isMain, matchesAny, repoRoot, withLock } from './lib.mjs';
 
 const SCHEMA = 'ek-test-ledger/1';
-const UNKNOWN = '（未知文件）';
+export const UNKNOWN_FILE = '（未知文件）';
+const UNKNOWN = UNKNOWN_FILE;
 const DAY = 86400000;
 const entities = { lt: '<', gt: '>', amp: '&', quot: '"', apos: "'" };
 
@@ -31,7 +32,9 @@ function owningFile(attrs, suite, root) {
   const parts = attrs.classname ? attrs.classname.split('.') : [];
   let end = parts.length;
   while (end > 1 && /^Test/.test(parts[end - 1])) end--;
-  const pythonFiles = (end < parts.length ? [parts.length, end] : [parts.length]).filter((n) => n > 0).map((n) => parts.slice(0, n).join('/') + '.py');
+  // 从最长的模块路径起逐个边界验证，先命中存在的文件者胜（Test 开头的模块段因此优先按模块认）
+  const pythonFiles = [];
+  for (let n = parts.length; n >= end && n > 0; n--) pythonFiles.push(parts.slice(0, n).join('/') + '.py');
   for (const guess of [suite.name, attrs.classname, ...pythonFiles]) {
     if (!guess) continue;
     const rel = fileName(guess, root);
@@ -338,12 +341,18 @@ export function formatReport(report) {
 /** 报告的“有没有被改过”的标记：修改时间和状态变更时间（纳秒；后者不能被改回去，原地改写并还原修改时间也会变）、大小和文件编号。 */
 const signature = (stat) => `${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}:${stat.ino}`;
 
-/** 与 glob 或字面路径匹配的候选报告（绝对路径，已排序）；glob 本身出错记进 errors。 */
-function reportCandidates(root, patterns) {
+/** 配置来源的模式在词法上就越出仓库（绝对路径、盘符、含 .. 段）：不交给 glob 枚举，免得去遍历仓库外的目录。 */
+function escapingPattern(normalized) {
+  return normalized.startsWith('/') || /^[A-Za-z]:/.test(normalized) || normalized.split('/').includes('..');
+}
+
+/** 与 glob 或字面路径匹配的候选报告（绝对路径，已排序）；glob 本身出错记进 errors。confine 时先排除词法越界的模式。 */
+function reportCandidates(root, patterns, { confine = false } = {}) {
   const found = new Set();
   const errors = [];
   for (const pattern of patterns) {
     const normalized = pattern.replaceAll('\\', '/');
+    if (confine && escapingPattern(normalized)) continue;
     let candidates;
     try { candidates = /[*?[\]{}]|[!+@]\(/.test(normalized) ? fs.globSync(normalized, { cwd: root }) : [normalized]; } catch (error) {
       errors.push({ path: normalized, error: error.code ?? error.message });
@@ -370,7 +379,7 @@ function outsideRepo(root, file) {
  */
 export function snapshotReports(root, patterns, { confine = false } = {}) {
   const marks = new Map();
-  const { files, errors } = reportCandidates(root, patterns);
+  const { files, errors } = reportCandidates(root, patterns, { confine });
   if (errors.length) throw Object.assign(new Error(errors[0].error), { code: errors[0].error });
   for (const file of files) {
     if (confine && outsideRepo(root, file)) continue;
@@ -422,11 +431,8 @@ function descriptorInside(fd, stat, { realRoot, root, file, inside }) {
  */
 export function readReports(root, patterns, startedAt = -Infinity, { confine = false, before = null } = {}) {
   const realRoot = confine ? fs.realpathSync(root) : null;
-  const inside = (file) => {
-    const rel = path.relative(realRoot, file);
-    return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
-  };
-  const { files, errors } = reportCandidates(root, patterns);
+  const inside = (file) => !outsideRepo(realRoot, file);
+  const { files, errors } = reportCandidates(root, patterns, { confine });
   const out = [...errors];
   const flags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
   for (const file of files) {
@@ -502,17 +508,12 @@ export function recordTests({ root, config, patterns = config.testReports, start
  */
 export function ledgerLockName(file) {
   // 文件本身是符号链接（含指向尚不存在的目标）时先跟到链接的目标：追加写会跟随链接，锁要锁在写入真正落到的文件上
-  let abs = path.resolve(file);
+  let abs = physicalPath(file);
   for (let hops = 0; hops < 40; hops++) {
     let link = null;
-    let base = path.dirname(abs);
-    try {
-      if (fs.lstatSync(abs).isSymbolicLink()) link = fs.readlinkSync(abs);
-      // 相对链接从链接所在目录的真实位置起算（目录本身可能是链接，.. 要在解析之后才折叠）
-      if (link !== null) base = fs.realpathSync(base);
-    } catch { break; }
+    try { if (fs.lstatSync(abs).isSymbolicLink()) link = fs.readlinkSync(abs); } catch { break; }
     if (link === null) break;
-    abs = path.resolve(base, link);
+    abs = physicalPath(link, path.dirname(abs));
   }
   const rest = [];
   let current = abs;
@@ -528,6 +529,23 @@ export function ledgerLockName(file) {
   }
   const target = path.join(real, ...rest);
   return 'test-ledger-' + createHash('sha256').update(target.toLowerCase()).digest('hex').slice(0, 16);
+}
+
+/**
+ * 路径按文件系统的解析次序化为绝对路径：POSIX 上 .. 作用在已经解析过链接的上一级（目录链接后接 .. 回到链接目标的上级）；
+ * Windows 在访问文件系统之前就按文字折叠 .. ，这里同样处理。base 是相对路径的起点（默认当前目录）。
+ */
+function physicalPath(p, base = process.cwd()) {
+  if (process.platform === 'win32') return path.resolve(base, p);
+  const root = path.isAbsolute(p) ? path.parse(p).root : null;
+  let current = root ?? physicalPath(base);
+  for (const part of p.slice(root?.length ?? 0).split('/')) {
+    if (part === '' || part === '.') continue;
+    if (part === '..') { current = path.dirname(current); continue; }
+    const next = path.join(current, part);
+    try { current = fs.realpathSync(next); } catch { current = next; }
+  }
+  return current;
 }
 
 /** 取两个修订之间的改动文件；git 出错时显式报告原因。 */

@@ -705,3 +705,14 @@ test('F17 闸门写台账：后一个分组没有写报告时，前一个分组�
   assert.equal(affected.filter((e) => e.file === 'test/g1.test.ts').length, 1, '前一组的报告只记一次：' + JSON.stringify(affected));
   assert.equal(affected.filter((e) => e.file === null).length, 1, '后一组没写报告，记一条命令级');
 });
+
+test('F28 闸门写台账：摘要把未归属文件的记录单列，不算进文件级', () => {
+  const NL = String.fromCharCode(10);
+  const xml = "<testsuites><testsuite name='s'><testcase name='t' classname='nowhere' time='0.1'/></testsuite></testsuites>";
+  const unattributed = ["import fs from 'node:fs';", "fs.mkdirSync('reports', { recursive: true });", "fs.writeFileSync('reports/j.xml', \"" + xml + "\");", ''].join(NL);
+  const root = ledgerRepo({ testCommand: 'node mk-unattributed.mjs' });
+  write(root, 'mk-unattributed.mjs', unattributed);
+  const res = runGate({ root });
+  assert.equal(res.ok, true, res.messages.join(NL));
+  assert.ok(res.messages.some((m) => /测试台账：新增 1 条（文件级 0、未归属 1、命令级 0）/.test(m)), res.messages.join(NL));
+});

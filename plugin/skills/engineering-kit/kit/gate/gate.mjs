@@ -26,7 +26,7 @@ import path from 'node:path';
 import { checkAssertions, testCaseHintMessages } from './check-assertions.mjs';
 import { checkComments } from './check-comments.mjs';
 import { checkTestFirst } from './check-test-first.mjs';
-import { collectReports, recordTests, snapshotConfiguredReports } from './test-ledger.mjs';
+import { UNKNOWN_FILE, collectReports, recordTests, snapshotConfiguredReports } from './test-ledger.mjs';
 import {
   ALWAYS_IN_SCOPE,
   DEPENDENCY_FILES,
@@ -329,8 +329,9 @@ function runChecks({ root, config, affected = false, force = false, full = false
     } else {
       try {
         const entries = recordTests({ root, config, startedAt, exitCode: r.status, mode: plan.mode, changed: plan.changed ?? changed, commit: startCommit, batches: r.batches });
-        const filesCount = entries.filter((e) => e.file !== null).length;
-        messages.push(`测试台账：新增 ${entries.length} 条（文件级 ${filesCount}、命令级 ${entries.length - filesCount}）`);
+        const filesCount = entries.filter((e) => e.file !== null && e.file !== UNKNOWN_FILE).length;
+        const unattributed = entries.filter((e) => e.file === UNKNOWN_FILE).length;
+        messages.push(`测试台账：新增 ${entries.length} 条（文件级 ${filesCount}${unattributed ? `、未归属 ${unattributed}` : ''}、命令级 ${entries.length - filesCount - unattributed}）`);
       } catch (error) {
         messages.push(`警告：测试台账没写进去：${error.message}`);
       }

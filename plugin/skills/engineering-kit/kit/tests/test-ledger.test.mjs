@@ -1022,12 +1022,17 @@ test('F21 报告基线：读不出基线时 collectReports 不猜归属，降级
   const report = path.join(root, 'reports', 'a.xml');
   const xml = junit(tc('tests/a.test.mjs'));
   fs.writeFileSync(report, xml);
+  // 修改时间先定成可无损往返的整秒，再取基线：后面还原时才能确保 mtimeNs 完全相同
+  fs.utimesSync(report, 1700000000, 1700000000);
   const marks = snapshotReports(root, ['reports/*.xml']);
   assert.equal(readReports(root, ['reports/*.xml'], -Infinity, { confine: true, before: marks }).length, 0, '没改过的不收');
-  const old = fs.statSync(report);
+  const old = fs.statSync(report, { bigint: true });
   await new Promise((r) => setTimeout(r, 30));
   fs.writeFileSync(report, xml.replace('t"', 'u"'));
-  fs.utimesSync(report, old.atime, old.mtime);
+  fs.utimesSync(report, 1700000000, 1700000000);
+  const now = fs.statSync(report, { bigint: true });
+  assert.deepEqual([now.mtimeNs, now.size, now.ino], [old.mtimeNs, old.size, old.ino], '修改时间、大小、编号都与基线相同');
+  assert.notEqual(now.ctimeNs, old.ctimeNs, '状态变更时间变了');
   assert.equal(readReports(root, ['reports/*.xml'], -Infinity, { confine: true, before: marks }).length, 1, '同大小、同修改时间的原地改写也被认出');
 });
 
@@ -1038,6 +1043,10 @@ test('F22 pytest 模块段首字母大写：只剥 Test 开头的类名段，别
   commitAll(root, 'prefix');
   assert.deepEqual(parseJUnit(pytestXml('tests.Support.Helper'), { root }).files.map((f) => f.file), ['（未知文件）']);
   assert.deepEqual(parseJUnit(pytestXml('tests.Support.TestA'), { root }).files.map((f) => f.file), ['（未知文件）'], 'tests/Support.py 不存在就不再往前截到 tests.py');
+  // 模块段本身以 Test 开头：从最长的模块路径起逐个边界验证，真实模块优先于更短的无关前缀
+  write(root, 'tests/TestSupport.py', '# 真实模块\n');
+  commitAll(root, 'module named like a class');
+  assert.deepEqual(parseJUnit(pytestXml('tests.TestSupport.TestA'), { root }).files.map((f) => f.file), ['tests/TestSupport.py']);
 });
 
 test('F24 报告快照与采集共用越界边界：词法越界的候选不探测；单个候选读状态出错只单列它，同批合法报告仍归属', async () => {
@@ -1060,4 +1069,53 @@ test('F24 报告快照与采集共用越界边界：词法越界的候选不探�
   assert.ok(unknown?.error, '读不出基线的那一个单列：' + JSON.stringify(reports));
   const entries = buildEntries({ ...BASE_ARGS, root, reports });
   assert.deepEqual(entries.filter((e) => e.file !== null).map((e) => e.file), ['tests/a.test.mjs'], '合法报告仍是文件级');
+});
+
+// ---------- 0.11.0 复审问题的回归：一致性审 ----------
+
+test('F25 目录名以两个点开头（..reports）是合法的仓库内路径：不被当成越界；真正的 ../ 仍被排除', async () => {
+  const { readReports, snapshotReports } = await lib();
+  const root = repoWithTests();
+  fs.mkdirSync(path.join(root, '..reports'), { recursive: true });
+  write(root, '..reports/a.xml', junit(tc('tests/a.test.mjs')));
+  const marks = snapshotReports(root, ['..reports/a.xml'], { confine: true });
+  assert.equal(marks.size, 1, '快照认它在仓库内');
+  const out = readReports(root, ['..reports/a.xml'], -Infinity, { confine: true });
+  assert.deepEqual(out.map((r) => path.basename(r.path)), ['a.xml'], JSON.stringify(out));
+});
+
+test('F26 配置来源的 glob 在词法上越出仓库（../ 或绝对路径）：不交给 glob 枚举；显式 --junit（不限范围）照旧枚举', async () => {
+  const { readReports, snapshotReports } = await lib();
+  const root = repoWithTests();
+  fs.mkdirSync(path.join(root, 'reports'), { recursive: true });
+  write(root, 'reports/a.xml', junit(tc('tests/a.test.mjs')));
+  const outside = junitDir({ 'o.xml': '<testsuites/>' });
+  const patterns = ['../*/o.xml', slash(outside) + '/*.xml', 'reports/*.xml'];
+  const realGlob = fs.globSync;
+  const seen = [];
+  fs.globSync = (pattern, ...rest) => { seen.push(String(pattern)); return realGlob(pattern, ...rest); };
+  let out;
+  try {
+    snapshotReports(root, patterns, { confine: true });
+    out = readReports(root, patterns, -Infinity, { confine: true });
+  } finally { fs.globSync = realGlob; }
+  assert.ok(seen.length > 0 && seen.every((p) => p === 'reports/*.xml'), '只有仓库内的模式被枚举：' + seen.join('|'));
+  assert.deepEqual(out.map((r) => path.basename(r.path)), ['a.xml']);
+  const explicit = readReports(root, [slash(outside) + '/*.xml'], -Infinity, { confine: false });
+  assert.equal(explicit.length, 1, '显式 --junit 照旧枚举仓库外');
+});
+
+test('F27 台账锁名：POSIX 上目录链接后接 .. 回到链接目标的上级，按文件系统次序解析（Windows 按文字折叠，另行用例覆盖）', { skip: process.platform === 'win32' && 'Windows 按文字折叠 ..' }, async () => {
+  const { ledgerLockName } = await lib();
+  const dir = tmpDir('ekit-f27-');
+  const sub = path.join(dir, 'real', 'sub');
+  fs.mkdirSync(sub, { recursive: true });
+  fs.symlinkSync(sub, path.join(dir, 'alias'), 'dir');
+  // 用字符串拼接：path.join 会按文字折叠掉 ..
+  const viaAlias = dir + '/alias/../x.jsonl';
+  assert.equal(ledgerLockName(viaAlias), ledgerLockName(path.join(dir, 'real', 'x.jsonl')));
+  assert.notEqual(ledgerLockName(viaAlias), ledgerLockName(path.join(dir, 'x.jsonl')), '不是按文字折叠成 dir/x.jsonl');
+  // 悬空链接的目标字符串里含“目录链接 + ..”
+  fs.symlinkSync('alias/../y.jsonl', path.join(dir, 'link.jsonl'), 'file');
+  assert.equal(ledgerLockName(path.join(dir, 'link.jsonl')), ledgerLockName(path.join(dir, 'real', 'y.jsonl')));
 });

@@ -1052,6 +1052,8 @@ test('F18 申报各代的清理：写风险登记失败时不清；读不出、�
   const { head } = await fixAndRecord(root, 3);
   const unreadable = path.join(prDir(root), 'risks.g0123456789abcdef.json');
   const stale = path.join(prDir(root), 'risks.gfedcba9876543210.json');
+  const partial = path.join(prDir(root), 'risks.g2222222222222222.json');
+  fs.writeFileSync(partial, JSON.stringify({ pr: '7', failHead: 'e'.repeat(40), round: 8 }));
   fs.writeFileSync(unreadable, '{ 不是 JSON');
   fs.writeFileSync(stale, JSON.stringify({ pr: '7', failHead: 'f'.repeat(40), round: 9, entries: [] }));
   const rename = fs.renameSync;
@@ -1067,6 +1069,7 @@ test('F18 申报各代的清理：写风险登记失败时不清；读不出、�
   must(await closeRound(root, head));
   must(await writeRisks(root, head));
   assert.ok(fs.existsSync(unreadable), '读不出的一代保留');
+  assert.ok(fs.existsSync(partial), '可解析但结构不全（缺 entries）的一代也保留');
   assert.equal(fs.existsSync(stale), false, '确认针对别的失败提交与轮次的才清掉');
 });
 
