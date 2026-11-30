@@ -26,8 +26,8 @@ test('发布维护的执行位置表：步骤 2–6 都有对应行，与标签�
   assert.match(read('components/engineering-kit/SKILL.md'), /engineering-kit-vX\.Y\.Z/);
   // 独立复审的时点以项目规则为准
   const rules = read('AGENTS.md');
-  assert.match(rules, /Linux、Windows CI 成功后做独立代码复审/);
-  assert.match(doc, /Linux、Windows CI 都成功后才做/);
+  assert.match(rules, /复审可以与 CI 并行开始；Linux、Windows CI 全部通过后才登记、合并/);
+  assert.match(doc, /复审可以与 CI 并行开始；Linux、Windows CI 全部通过后才登记、合并/);
   // 逐格比对：表里每一行按竖线切成格，步骤 2 的几项各在各的位置，不能把双审放进 CI 一栏
   const cells = (label, work) => {
     const line = doc.split('\n').find((l) => l.startsWith(`| ${label} | ${work} |`));
@@ -38,8 +38,8 @@ test('发布维护的执行位置表：步骤 2–6 都有对应行，与标签�
   const D2 = 'D 发布（第 2 步，合并前）';
   assert.deepEqual(cells(D2, '跨平台全量测试'), { where: 'PR 的 CI（Linux、Windows）', who: '项目规则（AGENTS.md）' });
   const review = cells(D2, '独立代码复审与增量一致性审');
-  assert.ok(review.where.includes('Linux、Windows CI 都成功后才做'));
-  assert.ok(!review.where.includes('PR 的 CI（Linux、Windows）'), '双审不放在“PR 的 CI”里，时点是 CI 成功之后');
+  assert.ok(review.where.includes('Linux、Windows CI 全部通过后才登记、合并'));
+  assert.ok(!review.where.includes('PR 的 CI（Linux、Windows）'), '双审不放在“PR 的 CI”里，登记与合并在 CI 全部通过之后');
   assert.ok(review.where.includes('宿主子代理') && review.where.includes('外部执行器'));
   assert.ok(cells(D2, '运行 `build-plugin.mjs` 和 `evals`（生成与相关测试）').where.startsWith('当前会话本机跑'));
   const D4 = cells('D 发布（第 4 步）', '在标签对应的提交上打包并核对 SHA256SUMS');
