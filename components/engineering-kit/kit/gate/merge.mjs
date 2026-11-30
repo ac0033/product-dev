@@ -10,7 +10,7 @@
 // gh pr merge --match-head-commit（核对之后再有人推送，GitHub 会拒绝合并），默认 squash 并删除远端分支。
 // 任一项不满足就逐条列出原因、以 1 退出、不合并；gh 不存在或调用失败同样报错退出。
 // --wait-ci 在 PR 锁外等 CI；--update 核对抓取的仓库和目标分支、绑定预期头更新，按每轮抓取的主干策略等 CI，
-// 仓库地址无法解析时记录未核验的原因。队列最多三轮；最终在 PR 锁内复核队列已确认的目标分支与提交。
+// 队列只显示已识别的 GitHub 仓库名，地址无法解析时记录未核验的原因。队列最多三轮；最终在 PR 锁内复核队列已确认的目标分支与提交。
 // 用法：node scripts/engineering/gate/merge.mjs <PR> [--method squash|merge|rebase] [--wait-ci[=分钟]] [--update]
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -230,41 +230,41 @@ function githubRepo(address) {
   return match ? `${match[1]}/${match[2].replace(/\.git$/i, '')}`.toLowerCase() : null;
 }
 
-/** 在队列说明里显示地址；URL 中可能携带凭据，只保留协议、主机与路径。 */
+/** 队列只回显已识别的 GitHub 仓库名，原始地址可能携带凭据。 */
 function displayAddress(address) {
   if (!address) return '缺失';
-  if (!address.includes('://') || !URL.canParse(address)) return address;
-  const url = new URL(address);
-  return `${url.protocol}//${url.host}${url.pathname}`;
+  const repo = githubRepo(address);
+  return repo ? 'github.com/' + repo : '地址格式未识别，未回显';
 }
 
 /** 持合并队列锁时抓取两个私有引用，避免其他工作树的 fetch 覆盖比较依据；更新和等 CI 均不持 PR 锁。 */
 function mergeQueued(opts, config, notes) {
   const { root, pr, gh, minutes, method } = opts;
-  const run = (args) => {
+  const run = (args, failureHint) => {
     const result = opts.git(root, args);
-    if (!result.ok) throw new Error(`git ${args[0]} 失败：${result.err.trim() || '无法取得结果'}`);
+    if (!result.ok) throw new Error(`git ${args[0]} 失败：${failureHint || result.err.trim() || '无法取得结果'}`);
     return result.out.trim();
   };
   const { remote, branch } = fetchTarget(root, config, run);
   const requireBase = (st) => {
     if (st.baseRef !== branch) throw new Error(`PR 的目标分支是 ${st.baseRef ?? '（未知）'}，与配置的基准分支 ${branch} 不一致，不经队列合并`);
     const prRepo = githubRepo(st.url);
-    const remoteUrl = run(['remote', 'get-url', remote]);
+    const remoteUrl = run(['remote', 'get-url', remote], '无法读取抓取远端的地址');
     const remoteRepo = githubRepo(remoteUrl);
     if (!prRepo || !remoteRepo) {
       const unknown = [!prRepo && 'PR 地址', !remoteRepo && '抓取远端'].filter(Boolean).join('与');
       const note = `仓库身份未核验：无法解析${unknown}（PR 地址 ${displayAddress(st.url)}，抓取远端 ${displayAddress(remoteUrl)}）`;
       if (!notes.includes(note)) notes.push(note);
     } else if (prRepo !== remoteRepo) {
-      throw new Error(`PR 属于 ${prRepo}，抓取的远端指向 ${remoteRepo}，不经队列合并`);
+      throw new Error(`PR 属于 ${displayAddress(st.url)}，抓取的远端指向 ${displayAddress(remoteUrl)}，不经队列合并`);
     }
   };
   requireBase(readPr(root, pr, gh));
   const ref = 'refs/engineering-gate/merge-queue/' + randomUUID();
   const fetchTips = () => {
     run(['fetch', '--atomic', '--no-tags', '--no-write-fetch-head', '--', remote,
-      '+refs/heads/' + branch + ':' + ref + '/base', '+refs/pull/' + pr + '/head:' + ref + '/pr']);
+      '+refs/heads/' + branch + ':' + ref + '/base', '+refs/pull/' + pr + '/head:' + ref + '/pr'],
+      '请检查远端访问权限，以及基准分支和 PR 引用是否存在');
     const base = run(['rev-parse', '--verify', ref + '/base^{commit}']);
     const head = run(['rev-parse', '--verify', ref + '/pr^{commit}']);
     return { head, base, behind: run(['merge-base', base, head]) !== base };
