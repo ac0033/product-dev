@@ -247,19 +247,31 @@ function displayAddress(address) {
   return repo ? 'github.com/' + repo : '地址格式未识别，未回显';
 }
 
+/** 队列的 gh 调用统一指向抓取仓库；无法识别仓库时沿用调用方的 gh。 */
+function bindGh(gh, repo) {
+  if (!repo) return gh;
+  return (args, cwd, opts) => {
+    if (args[0] === 'pr') return gh([...args, '--repo', repo], cwd, opts);
+    if (args[0] === 'api') return gh(args.map((arg) => arg.replaceAll('{owner}/{repo}', repo)), cwd, opts);
+    return gh(args, cwd, opts);
+  };
+}
+
 /** 持合并队列锁时抓取两个私有引用，避免其他工作树的 fetch 覆盖比较依据；更新和等 CI 均不持 PR 锁。 */
 function mergeQueued(opts, config, notes) {
-  const { root, pr, gh, minutes, method } = opts;
+  const { root, pr, minutes, method } = opts;
   const run = (args, failureHint) => {
     const result = opts.git(root, args);
     if (!result.ok) throw new Error(`git ${args[0]} 失败：${failureHint || result.err.trim() || '无法取得结果'}`);
     return result.out.trim();
   };
   const { remote, branch } = fetchTarget(root, config, run);
-  const requireBase = (st) => {
+  const fetchUrl = () => run(['remote', 'get-url', remote], '无法读取抓取远端的地址');
+  const initialUrl = fetchUrl();
+  const gh = bindGh(opts.gh, githubRepo(initialUrl));
+  const requireBase = (st, remoteUrl = fetchUrl()) => {
     if (st.baseRef !== branch) throw new Error(`PR 的目标分支是 ${st.baseRef ?? '（未知）'}，与配置的基准分支 ${branch} 不一致，不经队列合并`);
     const prRepo = githubRepo(st.url);
-    const remoteUrl = run(['remote', 'get-url', remote], '无法读取抓取远端的地址');
     const remoteRepo = githubRepo(remoteUrl);
     if (!prRepo || !remoteRepo) {
       const unknown = [!prRepo && 'PR 地址', !remoteRepo && '抓取远端'].filter(Boolean).join('与');
@@ -269,7 +281,7 @@ function mergeQueued(opts, config, notes) {
       throw new Error(`PR 属于 ${displayAddress(st.url)}，抓取的远端指向 ${displayAddress(remoteUrl)}，不经队列合并`);
     }
   };
-  requireBase(readPr(root, pr, gh));
+  requireBase(readPr(root, pr, gh), initialUrl);
   const ref = 'refs/engineering-gate/merge-queue/' + randomUUID();
   const fetchTips = () => {
     run(['fetch', '--atomic', '--no-tags', '--no-write-fetch-head', '--', remote,
@@ -292,13 +304,13 @@ function mergeQueued(opts, config, notes) {
         if (st.draft) throw new Error(draftHint(pr));
         requireHead(tips.head, st.head);
         updateBranch(root, pr, gh, st.head);
-        const updated = updatedHead(opts, tips.head);
+        const updated = updatedHead({ ...opts, gh }, tips.head);
         tips = fetchTips();
         requireHead(updated, tips.head);
         notes.push(`第 ${round} 轮已更新分支，最终提交 ${tips.head.slice(0, 12)}`);
       } else notes.push(`第 ${round} 轮已包含主干，无需更新，最终提交 ${tips.head.slice(0, 12)}`);
       const policy = configAtRev(root, tips.base) ?? config;
-      const waited = waitForCi({ ...opts, minutes, requiredChecks: policy.requiredChecks, expectHead: tips.head });
+      const waited = waitForCi({ ...opts, gh, minutes, requiredChecks: policy.requiredChecks, expectHead: tips.head });
       if (!waited.ok) return { ok: false, problems: waited.lines, notes, head: waited.head, ci: waited.st?.ci ?? null };
       requireBase(waited.st);
       notes.push(...waited.lines);

@@ -130,7 +130,11 @@ test('B6：真实 CLI 只带 update 也会在队列锁内等 CI 再合并', asyn
   assert.deepEqual(heldLocks(root), []);
 });
 
-async function exercise({ rounds = 1, startsBehind = true, advanceDuringCi = false, updateError = false, unchanged = false, conflict = false, ciFailure, retireCheck = false } = {}) {
+// 只注入远端地址的读取，所有 fetch 始终访问同一个临时 bare 仓库。
+const localFetch = (remoteUrl) => (cwd, args) => args.join(' ') === 'remote get-url origin'
+  ? { ok: true, out: remoteUrl } : runGit(cwd, args);
+
+async function exercise({ rounds = 1, startsBehind = true, advanceDuringCi = false, updateError = false, unchanged = false, conflict = false, ciFailure, retireCheck = false, remoteUrl, prUrl } = {}) {
   assert.equal(typeof gate.mergeWithUpdate, 'function', '规格 1.7 应导出 mergeWithUpdate');
   const { root, remote, bases, heads } = await remoteRepo(rounds, conflict, retireCheck);
   let baseNumber = startsBehind ? 1 : 0;
@@ -157,7 +161,7 @@ async function exercise({ rounds = 1, startsBehind = true, advanceDuringCi = fal
       if (ciFailure === 'head-changed') reportedHead = 'd'.repeat(40);
     }
     if (retireCheck && headNumber > 0) checks = checks.map((check) => ({ ...check, name: 'new-unit' }));
-    return ciView(reportedHead, checks, { mergeable: conflict && headNumber ? 'CONFLICTING' : 'MERGEABLE',
+    return ciView(reportedHead, checks, { url: prUrl, mergeable: conflict && headNumber ? 'CONFLICTING' : 'MERGEABLE',
       mergeStateStatus: conflict && headNumber ? 'DIRTY' : 'CLEAN' });
   }, {
     api: (args) => {
@@ -177,6 +181,7 @@ async function exercise({ rounds = 1, startsBehind = true, advanceDuringCi = fal
   try {
     process.env.GIT_TRACE2_EVENT = trace;
     result = await gate.mergeWithUpdate({ root, pr: '7', method: 'squash', minutes: 2, gh, now: clock.now,
+      git: remoteUrl ? localFetch(remoteUrl) : runGit,
       sleep(ms) {
         clock.sleep(ms);
         locksDuringSleep.push(heldLocks(root));
@@ -194,7 +199,7 @@ async function exercise({ rounds = 1, startsBehind = true, advanceDuringCi = fal
   assert.deepEqual(heldLocks(root), [], '合并入口结束后释放锁');
   const fetches = fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').trim().split('\n')
     .map((line) => JSON.parse(line)).filter((e) => e.event === 'start' && e.argv.includes('fetch')).map((e) => e.argv) : [];
-  return { updates, merges, pendingHeads, heads, result, clock, fetches, locksDuringSleep };
+  return { calls: gh.calls, updates, merges, pendingHeads, heads, result, clock, fetches, locksDuringSleep };
 }
 
 test('B6：落后时更新、等待并沿用旧记录，合并命令绑定新提交', async () => {
@@ -204,6 +209,8 @@ test('B6：落后时更新、等待并沿用旧记录，合并命令绑定新提
   const notes = r.result.notes.join('\n');
   assert.match(notes, /更新/);
   assert.match(notes, /沿用/);
+  assert.match(notes, /仓库身份未核验/);
+  assert.ok(r.calls.every((args) => !args.includes('--repo')));
   assert.ok(notes.includes(r.heads[1].slice(0, 12)), notes);
   assert.equal(r.updates.length, 1, JSON.stringify(r.result));
   assert.deepEqual(r.updates[0].args, ['api', '--method', 'PUT', 'repos/{owner}/{repo}/pulls/7/update-branch', '-f', 'expected_head_sha=' + r.heads[0]]);
@@ -345,9 +352,6 @@ test('R2 C-M1：队列入口和更新前核对仓库，兼容本地远端和旧 
   const { root, remote, bases, head } = await remoteRepo(1);
   const url = 'https://github.com/Team/Project/pull/7';
   const other = 'https://github.com/another/project/pull/7';
-  // 只注入远端地址的读取，所有 fetch 始终访问同一个临时 bare 仓库。
-  const localFetch = (remoteUrl) => (cwd, args) => args.join(' ') === 'remote get-url origin'
-    ? { ok: true, out: remoteUrl } : runGit(cwd, args);
   for (const [remoteUrl, prUrl, ok] of [
     ['https://github.com/team/project.git', url, true],
     ['ssh://git@ssh.github.com:443/team/project.git', url, true],
@@ -374,7 +378,10 @@ test('R2 C-M1：队列入口和更新前核对仓库，兼容本地远端和旧 
       if (!prUrl) assert.match(reason, /PR 地址/);
       if (remoteUrl === remote) assert.match(reason, /抓取远端/);
     } else assert.deepEqual(notes, []);
-    if (!ok) assert.ok(result.problems.join(' ').includes('PR 属于 github.com/another/project，抓取的远端指向 github.com/team/project，不经队列合并'));
+    if (!ok) {
+      assert.ok(result.problems.join(' ').includes('PR 属于 github.com/another/project，抓取的远端指向 github.com/team/project，不经队列合并'));
+      assert.ok(gh.calls.every((args) => args[0] === 'pr' && args[1] === 'view'));
+    }
   }
   git(remote, ['update-ref', 'refs/heads/main', bases[1]]);
   let reads = 0;
@@ -519,4 +526,16 @@ test('updatedHead 超过 60 秒截止才返回新头时不接受并释放队列�
   assert.equal(mergedCount, 0);
   assert.deepEqual(heldLocks(root), []);
   assert.equal(withLock(root, 'merge-queue', () => true), true);
+});
+
+test('GitHub 抓取远端绑定所有 PR 查询、更新分支和最终合并', async () => {
+  const r = await exercise({ remoteUrl: 'https://github.com/Team/Project.git', prUrl: 'https://github.com/team/project/pull/7' });
+  assert.equal(r.result.ok, true, r.result.problems.join('\n'));
+  assert.equal(r.result.head, r.heads[1]);
+  assert.equal(r.updates.length, 1);
+  assert.equal(r.merges.length, 1);
+  assert.deepEqual(r.updates[0].args, ['api', '--method', 'PUT', 'repos/team/project/pulls/7/update-branch', '-f', 'expected_head_sha=' + r.heads[0]]);
+  for (const args of r.calls.filter((args) => args[0] === 'pr')) {
+    assert.deepEqual(args.slice(-2), ['--repo', 'team/project'], args.join(' '));
+  }
 });
