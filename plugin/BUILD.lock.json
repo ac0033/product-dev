@@ -5,11 +5,11 @@
       "id": "engineering-kit",
       "dest": "skills/engineering-kit",
       "component": "engineering-kit",
-      "version": "0.12.0",
+      "version": "0.12.1",
       "license": "MIT",
       "changes": "头部去掉 disable-model-invocation，加 user-invocable: false",
       "fileCount": 78,
-      "sha256": "cc0c6772fbbaa8fc6468d446c5f914cec143540c4319162b4b7f424840e18a9e"
+      "sha256": "5bc4dcf087780197eeb58e2b1bb5f5796ebd3e5a00d60521bfe0dd2f21924ff9"
     },
     {
       "id": "product-design-orchestrator",
