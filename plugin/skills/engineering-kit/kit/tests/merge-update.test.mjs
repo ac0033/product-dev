@@ -210,7 +210,7 @@ test('B6：落后时更新、等待并沿用旧记录，合并命令绑定新提
   assert.match(notes, /更新/);
   assert.match(notes, /沿用/);
   assert.match(notes, /仓库身份未核验/);
-  assert.ok(r.calls.every((args) => !args.includes('--repo')));
+  assert.ok(r.calls.every((args) => !args.includes('--repo') && !args.includes('--hostname')));
   assert.ok(notes.includes(r.heads[1].slice(0, 12)), notes);
   assert.equal(r.updates.length, 1, JSON.stringify(r.result));
   assert.deepEqual(r.updates[0].args, ['api', '--method', 'PUT', 'repos/{owner}/{repo}/pulls/7/update-branch', '-f', 'expected_head_sha=' + r.heads[0]]);
@@ -534,8 +534,34 @@ test('GitHub 抓取远端绑定所有 PR 查询、更新分支和最终合并', 
   assert.equal(r.result.head, r.heads[1]);
   assert.equal(r.updates.length, 1);
   assert.equal(r.merges.length, 1);
-  assert.deepEqual(r.updates[0].args, ['api', '--method', 'PUT', 'repos/team/project/pulls/7/update-branch', '-f', 'expected_head_sha=' + r.heads[0]]);
+  assert.deepEqual(r.updates[0].args, ['api', '--method', 'PUT', 'repos/team/project/pulls/7/update-branch',
+    '-f', 'expected_head_sha=' + r.heads[0], '--hostname', 'github.com']);
   for (const args of r.calls.filter((args) => args[0] === 'pr')) {
-    assert.deepEqual(args.slice(-2), ['--repo', 'team/project'], args.join(' '));
+    assert.deepEqual(args.slice(-2), ['--repo', 'github.com/team/project'], args.join(' '));
+  }
+});
+
+test('等 CI 期间抓取远端改变时终止队列合并', async (t) => {
+  const { root, head, remote } = await remoteRepo(0);
+  const initial = 'https://github.com/team/project.git';
+  for (const [label, changed, displayed] of [
+    ['另一个 GitHub 仓库', 'https://user:SECRET@github.com/team/other.git', 'github.com/team/other'],
+    ['本地路径', remote, '地址格式未识别，未回显'],
+    ['无法解析的地址', 'invalid address SECRET', '地址格式未识别，未回显'],
+  ]) {
+    await t.test(label, () => {
+      const clock = ciClock();
+      const gh = ciGh(() => ciView(head, clock.now() ? [greenCheck] : [pendingCheck],
+        { url: 'https://github.com/team/project/pull/7' }), { merge: () => success });
+      const result = gate.mergeWithUpdate({ root, pr: '7', gh, ...clock,
+        git: (cwd, args) => localFetch(clock.now() ? changed : initial)(cwd, args) });
+      assert.ok(clock.sleeps.length > 0, '远端在 CI 等待期间切换');
+      assert.equal(result.ok, false);
+      const problems = result.problems.join('\n');
+      assert.match(problems, /抓取远端的仓库身份在排队期间变化/);
+      assert.ok(problems.includes(displayed), problems);
+      assert.ok(![...result.problems, ...result.notes].some((line) => line.includes(changed) || line.includes('SECRET')));
+      assert.ok(gh.calls.every((args) => args[1] !== 'merge'));
+    });
   }
 });

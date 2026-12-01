@@ -251,8 +251,11 @@ function displayAddress(address) {
 function bindGh(gh, repo) {
   if (!repo) return gh;
   return (args, cwd, opts) => {
-    if (args[0] === 'pr') return gh([...args, '--repo', repo], cwd, opts);
-    if (args[0] === 'api') return gh(args.map((arg) => arg.replaceAll('{owner}/{repo}', repo)), cwd, opts);
+    if (args[0] === 'pr') return gh([...args, '--repo', 'github.com/' + repo], cwd, opts);
+    if (args[0] === 'api') {
+      const apiArgs = args.map((arg) => arg.replaceAll('{owner}/{repo}', repo));
+      return gh([...apiArgs, '--hostname', 'github.com'], cwd, opts);
+    }
     return gh(args, cwd, opts);
   };
 }
@@ -268,11 +271,15 @@ function mergeQueued(opts, config, notes) {
   const { remote, branch } = fetchTarget(root, config, run);
   const fetchUrl = () => run(['remote', 'get-url', remote], '无法读取抓取远端的地址');
   const initialUrl = fetchUrl();
-  const gh = bindGh(opts.gh, githubRepo(initialUrl));
+  const boundRepo = githubRepo(initialUrl);
+  const gh = bindGh(opts.gh, boundRepo);
   const requireBase = (st, remoteUrl = fetchUrl()) => {
+    const remoteRepo = githubRepo(remoteUrl);
+    if (boundRepo && remoteRepo !== boundRepo) {
+      throw new Error(`抓取远端的仓库身份在排队期间变化（入队时 ${displayAddress(initialUrl)}，当前 ${displayAddress(remoteUrl)}），不经队列合并`);
+    }
     if (st.baseRef !== branch) throw new Error(`PR 的目标分支是 ${st.baseRef ?? '（未知）'}，与配置的基准分支 ${branch} 不一致，不经队列合并`);
     const prRepo = githubRepo(st.url);
-    const remoteRepo = githubRepo(remoteUrl);
     if (!prRepo || !remoteRepo) {
       const unknown = [!prRepo && 'PR 地址', !remoteRepo && '抓取远端'].filter(Boolean).join('与');
       const note = `仓库身份未核验：无法解析${unknown}（PR 地址 ${displayAddress(st.url)}，抓取远端 ${displayAddress(remoteUrl)}）`;
