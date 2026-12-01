@@ -130,7 +130,8 @@ export function validateReviewData(data, { sections = [], flow, minChars = 0 } =
       if (!object(g, at, ['status', 'note', 'findings'])) continue;
       choice(g.status, `${at} status`, GAP_STATUSES);
       checkText(g.note, `${at} note`, { required: true });
-      if (g.status === 'insufficient' && data.verdict === 'pass') errors.push(`${at} 证据不足，不能通过`);
+      // 测试缺口检查只对高风险是必需的；低风险的静态复审自愿给出“证据不足”（如没有构建复现）只作说明，不挡通过
+      if (data.risk === 'high' && g.status === 'insufficient' && data.verdict === 'pass') errors.push(`${at} 证据不足，不能通过`);
       if ('findings' in g || g.status === 'gap') {
         const listed = g.findings;
         if (!Array.isArray(listed) || listed.some((id) => typeof id !== 'string' || !seen.has(id))) {

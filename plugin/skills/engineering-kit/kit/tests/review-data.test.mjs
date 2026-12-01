@@ -236,6 +236,15 @@ test('S4 结论与发现一致：通过却有高、中级发现、未修处置�
   assert.deepEqual(problemsOf(reviewData({ verdict: 'fail', findings: [finding({ severity: 'low', id: 'L1' }), finding({ severity: 'high', id: 'H1' })] })), []);
 });
 
+test('S4b 低风险：自愿给出的 testGaps 里证据不足不挡通过，高风险仍挡；缺口须列出高、中级编号的规则不变', () => {
+  const layers = { layers: { status: 'insufficient', note: '静态审查，没有构建复现。' } };
+  assert.deepEqual(problemsOf(reviewData({ verdict: 'pass', testGaps: gaps(layers) })), [], '低风险只给证据不足的说明，仍可通过');
+  const high = problemsOf(highPass({ testGaps: gaps(layers) }));
+  assert.ok(has(high, 'layers') && has(high, '证据不足'), high.join(' / '));
+  const gapWithoutFinding = problemsOf(reviewData({ verdict: 'pass', testGaps: gaps({ layers: { status: 'gap', note: '缺集成测试。', findings: [] } }) }));
+  assert.ok(has(gapWithoutFinding, 'layers'), '低风险给出 gap 仍须对应高、中级发现：' + gapWithoutFinding.join(' / '));
+});
+
 test('S6 风险高：必须有 testGaps，三项各有状态和说明', () => {
   const noGaps = problemsOf(reviewData({ risk: 'high' }));
   assert.ok(has(noGaps, 'testGaps'), noGaps.join(' / '));
