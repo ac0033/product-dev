@@ -172,7 +172,7 @@ function mergeLocked(root, no, gh, config, method, expectHead, expectBaseRef) {
   if (requestError) throw requestError;
   if (confirmation?.state === 'OPEN') {
     if (sameIdentity) return { ...result, pending: true };
-    return { ...result, problems: ['合并请求已提交，但 PR 的头提交或目标分支已变化，请重新核对'] };
+    return { ...result, problems: ['合并请求已提交，但 PR 的头提交或目标分支缺失或不符，请重新核对'] };
   }
   return { ...result, problems: ['合并请求已提交，无法确认已合并，PR 状态为 ' + (confirmation?.state ?? '（缺失）')] };
 }

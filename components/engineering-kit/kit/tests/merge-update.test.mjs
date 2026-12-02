@@ -79,7 +79,7 @@ test('二轮 M2：仅身份匹配的 OPEN 回包可报告待合并', async () =>
     const response = JSON.stringify({ state: 'OPEN', ...identity });
     const cli = ciCli(root, 'merge', ['7'], [ciView(head)], { env: { EK_TEST_MERGE_CONFIRM: response } });
     assert.equal(cli.status, code, cli.message);
-    assert.match(cli.message, code === 2 ? /已受理、待合并/ : /合并请求已提交，但 PR 的头提交或目标分支已变化，请重新核对/);
+    assert.match(cli.message, code === 2 ? /已受理、待合并/ : /合并请求已提交，但 PR 的头提交或目标分支缺失或不符，请重新核对/);
     if (code === 1) assert.doesNotMatch(cli.message, /已受理、待合并/);
   }
 });

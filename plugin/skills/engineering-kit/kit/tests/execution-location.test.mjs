@@ -23,6 +23,7 @@ test('升级核实 M1：安装到项目的说明给出首次切换 CI 的取证�
   assert.match(step(4), /项目配置.*可用全量记录.*改跑全量/);
   assert.match(step(4), /实际需要全量.*本机.*云端/);
   assert.match(step(4), /推送/);
+  assert.match(step(4), /默认只做静态检查.*显式.*--affected.*--full.*写测试记录/);
 });
 
 test('首轮文档：纯文档合并的目标核对、基准解析与 CI 本机记录', () => {
