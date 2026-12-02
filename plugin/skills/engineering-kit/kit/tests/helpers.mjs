@@ -240,16 +240,26 @@ export function ciView(head, checks = [greenCheck], extra = {}) {
 /** gh 的协议边界：只接受明确提供的子命令，保留原始参数供断言。 */
 export function ciGh(view, handlers = {}) {
   const calls = [];
+  let lastView;
   const gh = (args) => {
     calls.push([...args]);
     if (args[0] === 'pr' && args[1] === 'view') {
-      return { status: 0, stdout: JSON.stringify(typeof view === 'function' ? view(args) : view), stderr: '' };
+      if (args[args.indexOf('--json') + 1] === 'state,headRefOid,baseRefName' && calls.at(-2)?.[1] === 'merge') {
+        return { status: 0, stdout: JSON.stringify({ state: 'MERGED', headRefOid: lastView.headRefOid, baseRefName: lastView.baseRefName }), stderr: '' };
+      }
+      lastView = typeof view === 'function' ? view(args) : view;
+      return { status: 0, stdout: JSON.stringify(lastView), stderr: '' };
     }
     if (args[0] === 'api' && handlers.api) return handlers.api(args);
     if (args[0] === 'pr' && handlers[args[1]]) return handlers[args[1]](args);
     throw new Error('意外的 gh 调用：' + args.join(' '));
   };
   return Object.assign(gh, { calls });
+}
+
+/** 常规合并夹具：请求成功，后续查询确认 MERGED。 */
+export function mergedPrGh(view) {
+  return ciGh(view, { merge: () => ({ status: 0, stdout: '', stderr: '' }) });
 }
 
 export function ciReviewOptions(root, head, kind = 'code', data = {}) {
@@ -288,6 +298,7 @@ function installCliFixture() {
   const monotonicStart = process.hrtime.bigint;
   let elapsed = 0;
   let viewIndex = 0;
+  let lastView;
   Date.now = () => clockStart() + elapsed;
   process.hrtime.bigint = () => monotonicStart() + BigInt(elapsed) * 1000000n;
   const advance = (ms) => {
@@ -355,10 +366,14 @@ function installCliFixture() {
     const published = reportFile ? fs.existsSync(reportFile) : undefined;
     fs.appendFileSync(settings.log, JSON.stringify({ args, locks, published }) + '\n');
     if (args[0] === 'pr' && args[1] === 'view') {
-      const view = published === false ? settings.views[0]
+      if (args[args.indexOf('--json') + 1] === 'state,headRefOid,baseRefName') {
+        const confirmed = { state: 'MERGED', headRefOid: lastView.headRefOid, baseRefName: lastView.baseRefName };
+        return { status: 0, stdout: process.env.EK_TEST_MERGE_CONFIRM ?? JSON.stringify(confirmed), stderr: '' };
+      }
+      lastView = published === false ? settings.views[0]
         : locks.includes('pr-7') && settings.lockedView ? settings.lockedView
         : settings.views[Math.min(viewIndex++, settings.views.length - 1)];
-      return { status: 0, stdout: JSON.stringify(view), stderr: '' };
+      return { status: 0, stdout: JSON.stringify(lastView), stderr: '' };
     }
     if (args[0] === 'pr' && args[1] === 'merge') return { status: 0, stdout: '', stderr: '' };
     throw new Error('未预期的 gh 调用：' + args.join(' '));

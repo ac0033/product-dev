@@ -41,6 +41,91 @@ test('B6：无 update 时成功合并且从未取得队列锁或更新分支', a
   assert.ok(cli.calls.every((c) => !c.locks.includes('merge-queue') && c.args[1] !== 'update-branch'));
 });
 
+test('H2：普通合并拒绝错误或缺失的实时目标，等待后复查改向', async () => {
+  const { root, head } = ciPrRepo();
+  await reviews(root, head);
+  for (const [flags, baseRefName] of [[[], 'release'], [[], undefined], [['--wait-ci'], 'release']]) {
+    const lockedView = ciView(head, [greenCheck], { baseRefName });
+    const cli = ciCli(root, 'merge', ['7', ...flags], [ciView(head)], { lockedView });
+    assert.equal(cli.status, 1, cli.message);
+    assert.match(cli.message, /目标分支.*main/);
+    assert.equal(merged(cli).length, 0);
+  }
+});
+
+test('M8：合并后重读远端，退出码区分已合并、已受理与无法确认', async () => {
+  const { root, head } = ciPrRepo();
+  await reviews(root, head);
+  for (const [response, code, message] of [
+    [JSON.stringify({ state: 'OPEN', headRefOid: head, baseRefName: 'main' }), 2, /已受理、待合并/], [JSON.stringify({ state: 'MERGED', headRefOid: head, baseRefName: 'main' }), 0, /已合并 PR/],
+    ['{"state":"CLOSED"}', 1, /CLOSED/], ['{}', 1, /状态/], ['invalid', 1, /状态/],
+  ]) {
+    const cli = ciCli(root, 'merge', ['7'], [ciView(head)], { env: { EK_TEST_MERGE_CONFIRM: response } });
+    assert.equal(cli.status, code, cli.message);
+    assert.match(cli.message, message);
+    if (code !== 0) assert.doesNotMatch(cli.message, /已合并 PR|远端分支已删除/);
+    assert.deepEqual(cli.calls.slice(-2).map(c => c.args[1]), ['merge', 'view']);
+  }
+});
+
+test('二轮 M2：仅身份匹配的 OPEN 回包可报告待合并', async () => {
+  const { root, head } = ciPrRepo();
+  await reviews(root, head);
+  for (const [identity, code] of [
+    [{ headRefOid: head, baseRefName: 'main' }, 2],
+    [{ headRefOid: 'b'.repeat(40), baseRefName: 'main' }, 1],
+    [{ headRefOid: head, baseRefName: 'release' }, 1], [{ baseRefName: 'main' }, 1], [{ headRefOid: head }, 1],
+  ]) {
+    const response = JSON.stringify({ state: 'OPEN', ...identity });
+    const cli = ciCli(root, 'merge', ['7'], [ciView(head)], { env: { EK_TEST_MERGE_CONFIRM: response } });
+    assert.equal(cli.status, code, cli.message);
+    assert.match(cli.message, code === 2 ? /已受理、待合并/ : /合并请求已提交，但 PR 的头提交或目标分支缺失或不符，请重新核对/);
+    if (code === 1) assert.doesNotMatch(cli.message, /已受理、待合并/);
+  }
+});
+
+test('首轮 M2：MERGED 但头或目标不符时 CLI 拒绝为已核对的提交背书', async () => {
+  const { root, head } = ciPrRepo();
+  await reviews(root, head);
+  for (const identity of [{ headRefOid: 'b'.repeat(40), baseRefName: 'main' }, { headRefOid: head, baseRefName: 'release' }, {}]) {
+    const response = JSON.stringify({ state: 'MERGED', ...identity });
+    const cli = ciCli(root, 'merge', ['7'], [ciView(head)], { env: { EK_TEST_MERGE_CONFIRM: response } });
+    assert.equal(cli.status, 1, cli.message);
+    assert.match(cli.message, /PR 已合并，但无法确认是本次核对的版本/);
+    assert.ok(!cli.message.includes(head.slice(0, 12)), cli.message);
+  }
+});
+
+test('首轮 M3：命令出错后核对远端身份，仅已确认合并时提示手动清理', async () => {
+  const { root, head } = ciPrRepo();
+  await reviews(root, head);
+  const matches = { state: 'MERGED', headRefOid: head, baseRefName: 'main' };
+  for (const response of [matches, { ...matches, state: 'OPEN' }, { ...matches, baseRefName: 'other' }, null]) {
+    const calls = [];
+    const gh = args => {
+      calls.push(args);
+      if (args[1] === 'merge') return { status: 1, stderr: '本地清理失败\n第二行详情' };
+      if (calls.length === 1) return { status: 0, stdout: JSON.stringify(ciView(head)) };
+      return response ? { status: 0, stdout: JSON.stringify(response) } : { status: 1, stderr: '状态查询失败' };
+    };
+    const merge = () => gate.mergePr({ root, pr: '7', gh });
+    if (response === matches) {
+      const result = merge();
+      assert.equal(result.ok, true);
+      assert.match(result.notes.join(' '), /合并已发生.*命令返回错误.*本地清理失败.*手动清理分支/);
+      assert.doesNotMatch(result.notes.join(' '), /第二行详情/);
+    } else if (response?.state === 'MERGED') {
+      const result = merge();
+      assert.equal(result.ok, false);
+      assert.match(result.problems.join(' '), /PR 已合并，但无法确认是本次核对的版本/);
+    } else {
+      assert.throws(merge, /gh pr merge 失败：本地清理失败/);
+    }
+    assert.deepEqual(calls.map(args => args[1]), ['view', 'merge', 'view']);
+    assert.deepEqual(calls.at(-1).at(-1).split(',').sort(), ['baseRefName', 'headRefOid', 'state']);
+  }
+});
+
 test('B2：合并只带 wait-ci 时锁外等绿、进 PR 锁复查后合并', async () => {
   const { root, head } = ciPrRepo();
   await reviews(root, head);

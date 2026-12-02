@@ -557,6 +557,18 @@ function ledgerEntries(root) {
   return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
 }
 
+test('升级核实 M5：台账区分同一份代码在提交前后的测试', () => {
+  const root = ledgerRepo();
+  for (const matchesCommit of [false, true]) {
+    if (matchesCommit) commitAll(root, '提交与测试相同的内容');
+    const result = runGate({ root, force: true });
+    assert.equal(result.ok, true, result.messages.join('\n'));
+    const item = ledgerEntries(root).at(-1);
+    assert.equal(item.commit, git(root, ['rev-parse', 'HEAD']).trim());
+    assert.deepEqual(item.workspace, { base: result.record.base, treeHash: result.record.treeHash, matchesCommit });
+  }
+});
+
 const MK = [
   "import fs from 'node:fs';",
   "fs.mkdirSync('reports', { recursive: true });",

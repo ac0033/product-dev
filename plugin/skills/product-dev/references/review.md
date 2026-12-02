@@ -147,7 +147,7 @@
   "kind": "code",
   "verdict": "fail",
   "risk": "low",
-  "reviewedCommit": "<最终提交的完整 40 位哈希>",
+  "reviewedCommit": "<最终提交的完整哈希（40 位，SHA-256 仓库为 64 位）>",
   "reviewedBase": "<被审范围的起点：首轮是与主干的分叉点，修后复核是上一轮被审的提交>",
   "sections": {
     "范围": "读了哪些文件（含 diff 之外的调用方和测试），哪些没读、为什么。",

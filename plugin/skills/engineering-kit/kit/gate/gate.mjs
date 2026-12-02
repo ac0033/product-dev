@@ -15,7 +15,7 @@
 //   刚有过未通过的运行（全量或分组）时不沿用任何记录，全量未通过时同一棵树的全量通过记录作废。静态检查两种模式、复用与否都照常做。
 // 执行位置（modules.gate.fullTests）：local（默认）如上；ci 时全量测试交给 CI，默认只做静态检查——不跑测试命令、不写测试记录，
 //   输出写明交给 CI（merge.mjs 合并前核对 CI 在最终提交上全部通过）；--affected 仍按上面的规则跑受影响的分组（本机快速自查），
-//   --full 或 --force 在本机跑全量并写记录（CI 暂不可用等应急）。fullTests 是判定策略字段，取基准提交上的值，分支自己改不生效。
+//   --full 在本机跑全量并写记录，--force 强制重跑所选范围（单独使用时为全量）（CI 暂不可用等应急）。fullTests 是判定策略字段，取基准提交上的值，分支自己改不生效。
 // 闸门范围的口径见 lib.mjs 的 gateScope；基准分支设置取默认主干上的配置，判定策略（reviewIgnore 等）取基准提交上的配置，
 // 工作区写的值与生效值不同时输出提示行。
 // 用法：node scripts/engineering/gate/gate.mjs [--affected] [--force] [--full]
@@ -47,6 +47,7 @@ import {
   repoFiles,
   repoRoot,
   treeHash,
+  treeHashAt,
   writeRecord,
 } from './lib.mjs';
 
@@ -251,11 +252,11 @@ function runChecks({ root, config, affected = false, force = false, full = false
     }
 
     // 全量测试交给 CI：只做静态检查（上面已通过，含源码/测试 glob 误配检查），不跑测试命令、不写测试记录；
-    // 要在本机跑，显式加 --affected（受影响的分组）、--full（全量）或 --force（重跑全量）
+    // 要在本机跑，显式加 --affected（受影响的分组）、--full（全量）；两种范围都可加 --force 强制重跑
     if (config.fullTests === 'ci' && !full && !affected && !force) {
       return {
         ok: true,
-        messages: [...passLines, `全量测试交给 CI（modules.gate.fullTests=ci，CI：${config.ciRunner}），本机未跑测试；CI 在最终提交上跑全量，merge.mjs 合并前核对。要在本机跑：--affected（受影响的分组）、--full 或 --force（全量）`],
+        messages: [...passLines, `全量测试交给 CI（modules.gate.fullTests=ci，CI：${config.ciRunner}），本机未跑测试；CI 在最终提交上跑全量，merge.mjs 合并前核对。要在本机跑：--affected 选受影响的分组，--full 选全量；强制重跑用 --affected --force 或 --full --force`],
         record: null,
       };
     }
@@ -328,7 +329,10 @@ function runChecks({ root, config, affected = false, force = false, full = false
       messages.push('测试台账：测试运行期间代码发生了变化，本次不记台账');
     } else {
       try {
-        const entries = recordTests({ root, config, startedAt, exitCode: r.status, mode: plan.mode, changed: plan.changed ?? changed, commit: startCommit, batches: r.batches });
+        // 两份摘要使用同一批闸门路径。commit 保留开始时的 HEAD，workspace 标明实际测试的内容。
+        const workspace = { base: baseRev, treeHash: beforeHash,
+          matchesCommit: Boolean(startCommit) && treeHashAt(root, startCommit, before.scope) === beforeHash };
+        const entries = recordTests({ root, config, startedAt, exitCode: r.status, mode: plan.mode, changed: plan.changed ?? changed, commit: startCommit, workspace, batches: r.batches });
         const filesCount = entries.filter((e) => e.file !== null && e.file !== UNKNOWN_FILE).length;
         const unattributed = entries.filter((e) => e.file === UNKNOWN_FILE).length;
         messages.push(`测试台账：新增 ${entries.length} 条（文件级 ${filesCount}${unattributed ? `、未归属 ${unattributed}` : ''}、命令级 ${entries.length - filesCount - unattributed}）`);

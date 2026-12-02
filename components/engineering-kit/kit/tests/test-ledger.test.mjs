@@ -270,6 +270,20 @@ test('C5 报告：始终通过 / 始终失败 / 不稳定分类，只看文件�
   assert.ok(numbersIn(r.commandLevel).includes(3) && numbersIn(r.commandLevel).includes(2), `命令级共 3 条，其中未配置 2 条：${cmd}`);
 });
 
+test('升级核实 M7：命令级统计同时保留降级原因与结果', async () => {
+  const { buildReport, formatReport } = await lib();
+  const entries = ['pass', 'fail', 'fail', 'skip'].map((result) =>
+    entry({ file: null, result, note: '未配置 testReports' }));
+  const report = buildReport(entries);
+  assert.deepEqual(report.commandLevel.results, { pass: 1, fail: 2, skip: 1 });
+  assert.equal(report.commandLevel.notes['未配置 testReports'], 4);
+  const other = entry({ file: null, result: 'fail', note: '未找到 JUnit 报告' });
+  const output = formatReport(buildReport([...entries, other]));
+  assert.match(output, /未配置 testReports：4 条.*通过 1、失败 2、跳过 1/);
+  assert.match(output, /未找到 JUnit 报告：1 条.*通过 0、失败 1、跳过 0/);
+  assert.match(formatReport(report), /命令级记录 4 条.*通过 1、失败 2、跳过 1/);
+});
+
 test('C5 报告：各层的文件数、运行次数、失败次数、失败率', async () => {
   const { buildReport } = await lib();
   const es = [

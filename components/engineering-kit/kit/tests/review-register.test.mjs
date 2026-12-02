@@ -11,7 +11,13 @@ import { gateScope, loadConfig, readRecord, treeHash, withLock, withPrLock } fro
 import { mergePr } from '../gate/merge.mjs';
 import { compactFindings, fingerprint } from '../gate/review-data.mjs';
 import { recordReview } from '../gate/review.mjs';
-import { commitAll, failingData, featureRepo, finding, git, read, reviewData, reviewDataFile, SRC_HEADER, tmpDir, write } from './helpers.mjs';
+import { mergedPrGh, commitAll, failingData, featureRepo, finding, git, read, reviewData, reviewDataFile, SRC_HEADER, tmpDir, write } from './helpers.mjs';
+
+test('升级核实 M4：旧 Markdown 失败报告指向保留历史的完整复审路径', async () => {
+  const { readFailureFindings } = await import('../gate/review.mjs');
+  assert.throws(() => readFailureFindings({ verdict: 'fail', report: '旧失败报告.md' }),
+    (error) => ['完整', '--round first', '--prior-report', '逐条'].every((part) => error.message.includes(part)));
+});
 
 const GREEN = [
   { __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'SUCCESS' },
@@ -20,14 +26,7 @@ const GREEN = [
 
 /** 假的 gh：pr view 返回给定最终提交的打开状态 PR，其余命令成功；调用记在 calls 里。 */
 function fakeGh(head) {
-  const calls = [];
-  const gh = (args) => {
-    calls.push(args);
-    if (args[1] === 'view') return { status: 0, stdout: JSON.stringify({ state: 'OPEN', headRefOid: head, statusCheckRollup: GREEN }), stderr: '' };
-    return { status: 0, stdout: '', stderr: '' };
-  };
-  gh.calls = calls;
-  return gh;
+  return mergedPrGh({ state: 'OPEN', baseRefName: 'main', headRefOid: head, statusCheckRollup: GREEN });
 }
 
 /** pr 流程的功能分支仓库，返回 { root, main }：main 是分叉点（基准分支的提交号）。 */
@@ -94,6 +93,113 @@ test('S5 登记 pass：记录有 risk、reviewedBase、coverage full、dataSha�
   assert.equal(logLines(root), 1);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(prDir(root), 'log.jsonl'), 'utf8').trim()).coverage, 'full', '历史行也带 coverage');
   assert.equal(readRecord(root, 'review.json'), null, 'pr 流程不写工作区的 review.json');
+});
+
+test('首轮 M4：日志末行是残片时保留暂存和历史，给出按行恢复指引', () => {
+  const { root } = prRepo();
+  const dir = prDir(root);
+  fs.mkdirSync(dir, { recursive: true });
+  const log = path.join(dir, 'log.jsonl');
+  const tmp = path.join(dir, 'code.json.00000000-0000-4000-8000-000000000001.tmp');
+  const history = '{"kind":"code"}\n{"kind":';
+  const snapshot = '{"kind":"code"}\n';
+  fs.writeFileSync(log, history);
+  fs.writeFileSync(tmp, snapshot);
+  assert.throws(() => withPrLock(root, '7', () => assert.fail('不得进入登记')), e => {
+    assert.ok(e.message.includes(log + ':2'), e.message);
+    for (const part of [/暂存快照.*保留/, /最后一行.*中断.*残片/, /备份.*删.*残片.*重试/, /不得删除.*完整历史/]) assert.match(e.message, part);
+    return true;
+  });
+  assert.equal(fs.readFileSync(log, 'utf8'), history);
+  assert.equal(fs.readFileSync(tmp, 'utf8'), snapshot);
+  assert.equal(hasRecord(root), false);
+});
+
+test('二轮 M3：旧正式快照与残片并存时拦截登记和合并，人工修复后只计一次', () => {
+  const { root, main } = prRepo();
+  const oldHead = addCommit(root, 1);
+  const old = reg(root, data(oldHead, main));
+  assert.equal(old.ok, true, old.message);
+  const dir = prDir(root);
+  const log = path.join(dir, 'log.jsonl');
+  const official = path.join(dir, 'code.json');
+  const previous = fs.readFileSync(official);
+  const history = fs.readFileSync(log);
+  const head = addCommit(root, 2);
+  const report = failData(head, main);
+  const options = { root, pr: '7', kind: 'code', verdict: 'fail', summary: 's', reviewer: 'feature-dev:code-reviewer',
+    reportPath: reviewDataFile(report) };
+  const module = new URL('../gate/review.mjs', import.meta.url).href;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import fs from 'node:fs';
+    import { recordReview } from ${JSON.stringify(module)};
+    const append = fs.appendFileSync;
+    fs.appendFileSync = (file, content, ...rest) => {
+      if (file !== ${JSON.stringify(log)}) return append(file, content, ...rest);
+      append(file, content.slice(0, Math.floor(content.length / 2)));
+      process.exit(73);
+    };
+    const gh = () => ({ status: 0, stdout: JSON.stringify({ state: 'OPEN', headRefOid: ${JSON.stringify(head)}, statusCheckRollup: ${JSON.stringify(GREEN)} }) });
+    recordReview({ ...${JSON.stringify(options)}, gh });
+  `], { cwd: root, encoding: 'utf8' });
+  assert.equal(child.status, 73, child.stderr);
+  const temps = fs.readdirSync(dir).filter(name => name.startsWith('code.json.') && name.endsWith('.tmp'));
+  assert.equal(temps.length, 1);
+  const staged = path.join(dir, temps[0]);
+  const pending = fs.readFileSync(staged);
+  assert.equal(JSON.parse(pending).headSha, head);
+  const damaged = fs.readFileSync(log);
+  assert.deepEqual(damaged.subarray(0, history.length), history);
+  assert.throws(() => JSON.parse(damaged.subarray(history.length)), SyntaxError);
+  const gh = fakeGh(head);
+  const retry = () => recordReview({ ...options, gh });
+  for (const action of [retry, () => mergePr({ root, pr: '7', gh })]) {
+    assert.throws(action, /log\.jsonl:2.*暂存快照.*备份.*残片/);
+    assert.equal(gh.calls.length, 0);
+    assert.deepEqual(fs.readFileSync(log), damaged);
+    assert.deepEqual(fs.readFileSync(staged), pending);
+    assert.deepEqual(fs.readFileSync(official), previous);
+  }
+
+  const backup = log + '.bak';
+  fs.copyFileSync(log, backup);
+  fs.truncateSync(log, damaged.lastIndexOf(10) + 1);
+  assert.deepEqual(fs.readFileSync(log), history);
+  const result = retry();
+  assert.equal(result.ok, true, result.message);
+  assert.match(result.message, /第 1 轮/);
+  assert.deepEqual(LIB.readLog(log), [old.record, result.record]);
+  assert.deepEqual(latest(root), result.record);
+  assert.equal(fs.existsSync(staged), false);
+  assert.deepEqual(fs.readFileSync(backup), damaged);
+});
+
+test('升级核实 M9：追加历史后进程终止，下次取 PR 锁补齐快照且不重复计轮', () => {
+  const { root, main } = prRepo({ roundClosure: 'fix-and-record' });
+  const head = addCommit(root, 1);
+  const reportPath = reviewDataFile(failData(head, main));
+  const module = new URL('../gate/review.mjs', import.meta.url).href;
+  const source = `
+    import fs from 'node:fs';
+    import { recordReview } from ${JSON.stringify(module)};
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (to.endsWith('code.json')) process.exit(73);
+      return rename(from, to);
+    };
+    const view = ${JSON.stringify({ state: 'OPEN', headRefOid: head, statusCheckRollup: GREEN })};
+    const gh = () => ({ status: 0, stdout: JSON.stringify(view) });
+    recordReview({ root: ${JSON.stringify(root)}, reportPath: ${JSON.stringify(reportPath)},
+      pr: '7', kind: 'code', verdict: 'fail', reviewer: 'feature-dev:code-reviewer', summary: 's', gh });
+  `;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', source], { cwd: root, encoding: 'utf8' });
+  assert.equal(child.status, 73, child.stderr);
+  assert.equal(logLines(root), 1);
+  assert.equal(hasRecord(root), false);
+  const next = reg(root, data(head, main, { kind: 'consistency' }), { kind: 'consistency' });
+  assert.equal(next.ok, true, next.message);
+  assert.equal(latest(root).verdict, 'fail');
+  assert.equal(logLines(root), 2);
 });
 
 test('S1 报告文件是 Markdown 或坏 JSON 时拒绝并提示 JSON，不写任何记录', () => {
@@ -216,7 +322,10 @@ test('H7 合并入口：代码复审记录是 partial 或缺 coverage（旧记�
   const gh = fakeGh(head);
   const res = mergePr({ root, pr: '7', gh });
   assert.equal(res.ok, true, JSON.stringify(res.problems));
-  assert.deepEqual(gh.calls.at(-1), ['pr', 'merge', '7', '--squash', '--match-head-commit', head, '--delete-branch']);
+  assert.deepEqual(gh.calls.slice(-2), [
+    ['pr', 'merge', '7', '--squash', '--match-head-commit', head, '--delete-branch'],
+    ['pr', 'view', '7', '--json', 'state,headRefOid,baseRefName'],
+  ]);
 });
 
 test('S6 风险高：缺 --evidence-checked 拒绝（不写记录），带了成功且记录里有 evidenceChecked', () => {
@@ -620,7 +729,10 @@ test('L3 残留的引用锁文件挡住登记和合并时如实报错、不登�
   const gh = fakeGh(head);
   const m = mergePr({ root, pr: '7', gh });
   assert.equal(m.ok, true, JSON.stringify(m.problems));
-  assert.deepEqual(gh.calls.at(-1), ['pr', 'merge', '7', '--squash', '--match-head-commit', head, '--delete-branch']);
+  assert.deepEqual(gh.calls.slice(-2), [
+    ['pr', 'merge', '7', '--squash', '--match-head-commit', head, '--delete-branch'],
+    ['pr', 'view', '7', '--json', 'state,headRefOid,baseRefName'],
+  ]);
 });
 
 test('L6 临界区里别的进程建了新的 pr-7.lock、释放不了：有界重试后写 stderr 警告（含“没有释放”），fn 的返回值照常返回（0.10.1 代码 M4、一致性 M4）', () => {

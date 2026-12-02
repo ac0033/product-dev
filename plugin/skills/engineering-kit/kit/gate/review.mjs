@@ -22,13 +22,14 @@
 //       （必需检查须为成功，判定见 lib.mjs 的 ciStatus）时拒绝。pass、fail、accept 可带 --wait-ci[=分钟] 在锁外等 CI；
 //       并行登记最长等锁一分钟，进锁后重新核对草稿状态、CI 和被审提交。收口的修复差异扣除可验证的干净合入主干。
 //       记录放 git 公共目录：每个 kind 一份最新记录（merge.mjs 核对），每次登记另追加到 pr/<编号>/log.jsonl（轮次从这里数）。
-// 用法：node scripts/engineering/gate/review.mjs pass|fail [--kind code|consistency] --reviewer <名> --report <报告文件> --summary "<一句话>" [--user-decision "<用户的决定及出处>"]
+// 用法：node scripts/engineering/gate/review.mjs pass|fail [--kind code|consistency] --reviewer <名> --report <报告文件> --summary "<一句话>" [--evidence-checked "<中高风险核对的证据>"] [--user-decision "<用户的决定及出处>"]
 //       node scripts/engineering/gate/review.mjs defer --kind consistency --reason "<理由>"
 //       node scripts/engineering/gate/review.mjs accept --kind code|consistency --reviewer <名> --report <报告文件> --user-decision "<用户的决定及出处>"
 //       pr 流程的同样命令加 --pr <编号>，且必须带 --kind。
 //       开启轮次收口后，risks --pr <编号> --shared-summary code:M1="<可共享摘要>" [--fixed-in code:M1=路径] 生成风险登记（只存编号、指纹和摘要），
 //       提交后以 close --pr <编号> --summary "<说明>" 核对并登记；修复差异只放行白名单内的文件（见 review-rounds.mjs 的 closureProblems）。
 // 报告文件放在仓库之外（例如系统临时目录），它不属于被审代码。
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -52,6 +53,7 @@ import {
   prLogFile,
   prNumber,
   prRecordFile,
+  readLog,
   readPr,
   readRecord,
   REGISTER_LOCK_WAIT_MS,
@@ -145,18 +147,7 @@ function saveCopies(dir, record, data, evidenceChecked, keyword) {
   fs.writeFileSync(record.report, renderReport(data, { reviewer: record.reviewer, coverage: record.coverage, fingerprint: record.dataSha, keyword }), { flag: 'wx' });
 }
 
-/** 读登记历史，除空行外每行都必须是 JSON 对象。 */
-export function readLog(file) {
-  if (!fs.existsSync(file)) return [];
-  return fs.readFileSync(file, 'utf8').split('\n').flatMap((line, i) => {
-    if (!line.trim()) return [];
-    try {
-      const value = JSON.parse(line);
-      if (value !== null && typeof value === 'object' && !Array.isArray(value)) return [value];
-    } catch { /* 统一报告文件名与物理行号 */ }
-    throw new Error(`${file}:${i + 1} 不是合法的登记记录`);
-  });
-}
+export { readLog };
 
 /** 1–10 的中文数字（拦截提示里写“已审三轮”）；更大的写阿拉伯数字。 */
 function cnNumber(n) {
@@ -420,6 +411,9 @@ function savePrRecord(file, logFile, record) {
 
 /** 从失败登记的数据副本读完整发现，逐字节核对登记时保存的指纹。 */
 export function readFailureFindings(record) {
+  if (!record.data && !record.dataSha && record.report) {
+    throw new Error('上轮失败登记缺少复审数据副本，只有旧报告。先核对旧报告可共享的内容，用 --round first 从分叉点重新完整审查，带 --prior-report 附旧报告，用 --context 说明独立复审者须逐条核对旧发现并在报告中写明结果。保留原登记和轮次。');
+  }
   if (!record.data) throw new Error('上轮失败登记缺少复审数据副本');
   if (fs.statSync(record.data).size > MAX_REVIEW_BYTES) throw new Error('上一轮复审数据超过 512 KiB');
   const bytes = fs.readFileSync(record.data);
@@ -445,18 +439,22 @@ export function checkPrClosure(root, no, config, st, priorClose = {}) {
   const evidence = riskEvidence(no, state.latest);
   const registerPath = config.riskRegister;
   const blob = git(root, ['show', st.head + ':' + registerPath]);
-  const diff = failHead && repairStats(root, failHead, st.head, config);
-  // 白名单里的测试按失败提交（复审过的内容）上的 testGlobs 认定：修复差异里改配置本身会被白名单拦下，分支放宽 testGlobs 也绕不过去
+  const { diff, problem } = failHead ? repairStats(root, failHead, st.head, config) : {};
+  // 以净修复差异约束白名单。证明某处得到修复还要求最终内容确实不同于失败版本。
+  const net = diff && git(root, ['diff', '--no-renames', '--name-only', '-z', failHead, st.head]);
+  const changedSinceFailure = new Set(net?.ok ? net.out.split('\0') : []);
+  // 白名单里的测试按失败提交的 testGlobs 认定。
   const reviewedConfig = failHead ? configAtRev(root, failHead) : null;
   const exempt = (f) => isIgnoredDoc(f, config.reviewIgnore, registerPath) || (!!reviewedConfig && isTestFile(f, reviewedConfig));
   const problems = closureProblems({
     closure: config.roundClosure, flow: config.reviewFlow, state, prOpen: st.state === 'OPEN', ciProblems: st.draft ? [draftHint(no)] : st.ciProblems,
     head: st.head, failHead, headIsDescendant: !!failHead && git(root, ['merge-base', '--is-ancestor', failHead, st.head]).ok,
     registerPath, register: blob.ok ? parseRiskRegister(blob.out) : null, expected: evidence.expected,
-    fixDiff: diff ? [...diff.keys()] : [], exempt, declaredFixedIn: declaredFixedIn(root, no, state.latest),
+    fixDiff: diff ? [...diff.keys()] : [], changedSinceFailure, exempt, declaredFixedIn: declaredFixedIn(root, no, state.latest),
     ...priorClose,
   });
-  if (failHead && !diff) problems.push('无法读取最新失败提交到最终提交的修复差异');
+  if (problem) problems.push(problem);
+  else if (failHead && !net?.ok) problems.push('无法读取最新失败提交到最终提交的修复差异');
   // H7：部分覆盖的复审只能登记不通过，不能借收口放行；收口要求失败那一轮的每种审查都完整覆盖（一致性审的延期照旧）
   for (const [kind, record] of Object.entries(state.latest?.records ?? {})) {
     if (record.verdict === 'defer' || record.coverage === 'full') continue;
@@ -472,51 +470,68 @@ export { displayPath };
  * 修复差异按文件的增删行数（二进制文件写“二进制”），供主控核对同一文件里有没有夹带无关改动。
  * `--numstat -z` 每条记录以 NUL 结尾，记录里只有前两个制表符是列分隔符，其后的全部内容都是路径（路径可以含制表符）。
  */
-export function fixDiffLines(root, from, to, diff = repairStats(root, from, to)) {
+export function fixDiffLines(root, from, to, diff = repairStats(root, from, to).diff) {
   if (!diff) return ['  （读不出按文件的改动行数）'];
   return [...diff].map(([file, { binary, add, del }]) =>
     '  ' + displayPath(file) + '：' + (binary ? '二进制' : '+' + add + ' -' + del));
 }
 
-/** 逐个取第一父差异，扣除经验证的主干合入；无法验证链或含其他合并时保持原来的整体差异。 */
-function repairRanges(root, from, to, config) {
-  const whole = [[from, to]];
-  try {
-    let base;
-    const ranges = [];
-    for (const { sha, parents } of firstParentSteps(root, from, to)) {
-      if (parents.length === 1) ranges.push([parents[0], sha]);
-      else {
-        base ??= resolveBase(root, (config ?? loadConfig(root)).base);
-        if (!cleanMainMerge(root, sha, base).clean) return whole;
-      }
-    }
-    return ranges;
-  } catch {
-    return whole;
-  }
+/** 空数组表示链上没有合并；链不完整或有合并无法验证时返回 null。 */
+function verifiedMainMerges(root, from, to, config) {
+  let steps;
+  try { steps = firstParentSteps(root, from, to); } catch { return null; }
+  const merges = steps.filter(({ parents }) => parents.length > 1);
+  if (!merges.length) return merges;
+  const base = resolveBase(root, (config ?? loadConfig(root)).base);
+  return merges.every(({ sha }) => cleanMainMerge(root, sha, base).clean) ? merges : null;
 }
 
-/** 白名单与收口输出共用同一份逐文件统计；路径保留原字节分隔，读不出差异返回 null。 */
-function repairStats(root, from, to, config) {
-  const files = new Map();
-  for (const range of repairRanges(root, from, to, config)) {
-    const r = git(root, ['diff', '--no-renames', '--numstat', '-z', ...range]);
-    if (!r.ok) return null;
-    for (const row of r.out.split('\0').filter(Boolean)) {
-      const a = row.indexOf('\t');
-      const b = row.indexOf('\t', a + 1);
-      const file = row.slice(b + 1);
-      const stats = files.get(file) ?? { binary: false, add: 0, del: 0 };
-      if (row.startsWith('-\t')) stats.binary = true;
-      else {
-        stats.add += Number(row.slice(0, a));
-        stats.del += Number(row.slice(a + 1, b));
-      }
-      files.set(file, stats);
-    }
+/** 为失败提交补上已验证的主干变更，得到没有本轮修复时的对照树。 */
+function repairBase(root, from, merges) {
+  if (!merges) return null;
+  if (!merges.length) return from;
+
+  const env = { ...process.env,
+    GIT_AUTHOR_NAME: 'engineering-kit', GIT_COMMITTER_NAME: 'engineering-kit',
+    GIT_AUTHOR_EMAIL: 'gate@localhost', GIT_COMMITTER_EMAIL: 'gate@localhost',
+    GIT_AUTHOR_DATE: '2000-01-01T00:00:00Z', GIT_COMMITTER_DATE: '2000-01-01T00:00:00Z' };
+  const options = { cwd: root, encoding: 'utf8', env, maxBuffer: 64 * 1024 * 1024 };
+  let ours = from;
+  for (const { parents: [, upstream] } of merges) {
+    const tree = spawnSync('git', ['merge-tree', '--write-tree', ours, upstream], options);
+    if (tree.status === 1) return null; // Git 已算出冲突树，不能用它作为修复依据。
+    if (tree.status !== 0) throw new Error('git merge-tree：' + (tree.error?.message || tree.stderr.trim()));
+    // 保留两条父边，下一次重放才能用到这次合入的共同祖先。不移动任何引用。
+    const commit = spawnSync('git', ['commit-tree', tree.stdout.trim(), '-p', ours, '-p', upstream,
+      '--no-gpg-sign', '-m', 'engineering-kit repair baseline'], options);
+    if (commit.status !== 0) throw new Error('git commit-tree：' + (commit.error?.message || commit.stderr.trim()));
+    ours = commit.stdout.trim();
   }
-  return files;
+  return ours;
+}
+
+/** 收口按最终树里的净改动列路径和行数；无法构造对照树时拒绝收口。 */
+function repairStats(root, from, to, config) {
+  let merges, baseline;
+  try {
+    merges = verifiedMainMerges(root, from, to, config);
+    baseline = repairBase(root, from, merges);
+  } catch (error) {
+    return { problem: '无法构造修复对照树：' + error.message };
+  }
+  if (!baseline) return { problem: merges
+    ? '失败提交与合入的主干在对照树上冲突，收口不可用，请改走完整复审'
+    : '合入的主干中含无法核实为干净的合并，无法把主干变更与修复区分，收口不可用，请改走完整复审' };
+  const r = git(root, ['diff', '--no-renames', '--numstat', '-z', baseline, to]);
+  if (!r.ok) return { problem: '无法读取最新失败提交到最终提交的修复差异：' + r.err.trim() };
+  const files = new Map();
+  for (const row of r.out.split('\0').filter(Boolean)) {
+    const a = row.indexOf('\t');
+    const b = row.indexOf('\t', a + 1);
+    const binary = row.startsWith('-\t');
+    files.set(row.slice(b + 1), { binary, add: binary ? 0 : Number(row.slice(0, a)), del: binary ? 0 : Number(row.slice(a + 1, b)) });
+  }
+  return { diff: files };
 }
 
 /** 风险登记内容里旧格式（0.10.0）行的物理行号。 */

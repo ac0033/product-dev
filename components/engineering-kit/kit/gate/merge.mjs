@@ -4,11 +4,12 @@
 // 一致性审有 pass 或延期（defer）记录；两份记录针对最终提交或满足沿用条件。两种审查的 accept（报告不通过、用户已知情并决定接受风险）
 // 同样放行，输出写明“按用户决定接受风险放行”。旧记录只在第一父链上逐步核对后沿用：三种记录都认干净合入主干；
 // 代码复审与收口还允许纯文档提交。无法验证时按过期处理。改名按旧路径删除加新路径新增计。
-// 只改文档的 PR（本地算出的基准提交到最终提交之间的全部文件在 reviewIgnore 之内，本地没有最终提交时按含代码处理，
-// 与闸门同一口径：reviewFlow、reviewIgnore 等判定策略取基准提交上的配置，项目配置、豁免表和 scripts/engineering/** 永远不算文档）
-// 按分档不做审查，只核对 PR 打开与 CI 全过。开启轮次收口时，普通双审未通过则在同一把 PR 锁内重新核对已登记的收口及当前提交。全部满足才执行
-// gh pr merge --match-head-commit（核对之后再有人推送，GitHub 会拒绝合并），默认 squash 并删除远端分支。
-// 任一项不满足就逐条列出原因、以 1 退出、不合并；gh 不存在或调用失败同样报错退出。
+// 只改文档的 PR 只免双审记录，仍须核对实时目标分支、打开状态与 CI。基准分支解析失败直接报错。
+// 分类时本地缺最终提交、算不出共同提交或差异为空，按含代码处理。只改文档要求基准提交到最终提交的全部文件在 reviewIgnore 之内。
+// 与闸门同一口径：reviewFlow、reviewIgnore 等判定策略取基准提交上的配置，项目配置、豁免表、scripts/engineering/** 和风险登记文件永远不算文档。
+// 开启轮次收口时，普通双审未通过则在同一把 PR 锁内重新核对已登记的收口及当前提交。全部满足才执行
+// gh pr merge --match-head-commit（核对之后再有人推送，GitHub 会拒绝合并），默认 squash 并请求删除远端分支。
+// 合并命令返回后核对状态、最终提交与目标分支。确认本次合并退出 0；命令成功且同一提交和目标分支仍为 OPEN 时退出 2（已受理、待合并，请保留分支）；失败或无法确认退出 1。
 // --wait-ci 在 PR 锁外等 CI；--update 核对抓取的仓库和目标分支、绑定预期头更新，按每轮抓取的主干策略等 CI，
 // 队列只显示已识别的 GitHub 仓库名，地址无法解析时记录未核验的原因。队列最多三轮；最终在 PR 锁内复核队列已确认的目标分支与提交。
 // 用法：node scripts/engineering/gate/merge.mjs <PR> [--method squash|merge|rebase] [--wait-ci[=分钟]] [--update]
@@ -72,10 +73,11 @@ function readPrRecord(root, pr, kind) {
 }
 
 /**
- * 核对并合并 PR。返回 { ok, problems, notes, head, ci }：ok 为 true 表示已执行合并；notes 是放行时要写明的说明
+ * 核对并合并 PR。返回 { ok, problems, notes, head, ci, pending? }：ok 为 true 表示已确认合并的头与目标分支，pending 为 true 表示已受理、待合并；notes 是放行时要写明的说明
  * （按用户决定接受风险放行、沿用只改文档之前的代码复审记录、本地判断不了是否只改文档的原因）；
  * ci 是 ciStatus 的结果，其中 passed（成功的检查）与 skipped（被放行的跳过或中性的非必需检查）由命令行分开报告。
- * expectBaseRef 是队列核对的目标分支，与 expectHead 一起在 PR 锁内复核。项目未启用 pr 流程、参数不合法、gh 失败时抛错。
+ * expectBaseRef 是队列核对的目标分支，与 expectHead 一起在 PR 锁内复核。请求前的参数、配置或查询异常抛错。请求本身报错时仍重读 PR；重读失败或仍未合并时抛原错误。
+ * 请求成功后无法确认状态，或已合并但身份不符时返回 problems；错误退出但已确认本次合并时返回 ok 并在 notes 提示手动清理。
  */
 export function mergePr({ root, pr, method = 'squash', gh = defaultGh, expectHead, baseTip, expectBaseRef }) {
   // 排队后 PR 已包含刚抓取的主干，分叉点就是 baseTip；本地工作树的分叉点可能仍停在更新前。
@@ -92,8 +94,9 @@ export function mergePr({ root, pr, method = 'squash', gh = defaultGh, expectHea
 /** 锁内读取并核对同一 PR 的最新登记，合并仍绑定核对过的提交。 */
 function mergeLocked(root, no, gh, config, method, expectHead, expectBaseRef) {
   const st = readPr(root, no, gh, config.requiredChecks);
-  if (expectBaseRef !== undefined && st.baseRef !== expectBaseRef) {
-    return { ok: false, problems: [`PR 的目标分支已变为 ${st.baseRef ?? '（未知）'}，与队列核对的 ${expectBaseRef} 不一致`], head: st.head, ci: st.ci, notes: [] };
+  const target = expectBaseRef ?? fetchTarget(root, config).branch;
+  if (st.baseRef !== target) {
+    return { ok: false, problems: [`PR 的目标分支已变为 ${st.baseRef ?? '（未知）'}，与${expectBaseRef === undefined ? '配置的基准分支' : '队列核对的'} ${target} 不一致`], head: st.head, ci: st.ci, notes: [] };
   }
   if (expectHead && st.head !== expectHead) {
     return { ok: false, problems: [`最终提交已变化：等待的提交 ${expectHead.slice(0, 12)}，当前提交 ${st.head.slice(0, 12)}`], head: st.head, ci: st.ci, notes: [] };
@@ -141,8 +144,37 @@ function mergeLocked(root, no, gh, config, method, expectHead, expectBaseRef) {
     }
   }
   if (problems.length > 0) return { ok: false, problems, notes, head: st.head, ci: st.ci };
-  runGh(gh, ['pr', 'merge', no, `--${method}`, '--match-head-commit', st.head, '--delete-branch'], root);
-  return { ok: true, problems: [], notes, head: st.head, ci: st.ci };
+  let requestError;
+  try {
+    runGh(gh, ['pr', 'merge', no, `--${method}`, '--match-head-commit', st.head, '--delete-branch'], root);
+  } catch (error) {
+    requestError = error;
+  }
+  const result = { ok: false, problems: [], notes, head: st.head, ci: st.ci };
+  let confirmation;
+  try {
+    confirmation = JSON.parse(runGh(gh, ['pr', 'view', no, '--json', 'state,headRefOid,baseRefName'], root));
+  } catch (error) {
+    if (requestError) throw requestError;
+    return { ...result, problems: ['合并请求已提交，读取 PR 状态失败：' + error.message] };
+  }
+  const sameIdentity = confirmation?.headRefOid === st.head && confirmation?.baseRefName === target;
+  if (confirmation?.state === 'MERGED') {
+    if (!sameIdentity) {
+      return { ...result, problems: ['PR 已合并，但无法确认是本次核对的版本：最终提交或目标分支缺失或不符'] };
+    }
+    if (requestError) {
+      const firstLine = requestError.message.split(/\r?\n/, 1)[0];
+      notes.push('合并已发生，命令返回错误（多为分支清理失败）：' + firstLine + '，需手动清理分支');
+    }
+    return { ...result, ok: true };
+  }
+  if (requestError) throw requestError;
+  if (confirmation?.state === 'OPEN') {
+    if (sameIdentity) return { ...result, pending: true };
+    return { ...result, problems: ['合并请求已提交，但 PR 的头提交或目标分支缺失或不符，请重新核对'] };
+  }
+  return { ...result, problems: ['合并请求已提交，无法确认已合并，PR 状态为 ' + (confirmation?.state ?? '（缺失）')] };
 }
 
 /** CI 结果的报告行：成功的检查一行（标明必需与否），被放行的跳过或中性的非必需检查另起一行，不与成功项混在一起。 */
@@ -178,9 +210,11 @@ export function parseMergeArgs(argv) {
 }
 
 /** 将配置的基准分支拆成 fetch 的远端和分支名；远端默认分支通过符号引用解析。 */
-function fetchTarget(root, config, run) {
+function fetchTarget(root, config, runGit = git) {
   const base = resolveBase(root, config.base);
-  const full = run(['rev-parse', '--symbolic-full-name', base]);
+  const ref = runGit(root, ['rev-parse', '--symbolic-full-name', '--verify', base]);
+  if (!ref.ok) throw new Error('无法解析基准分支 ' + base + '：' + ref.err.trim());
+  const full = ref.out.trim();
   if (full.startsWith('refs/heads/')) return { remote: 'origin', branch: full.slice('refs/heads/'.length) };
   if (!full.startsWith('refs/remotes/')) throw new Error('无法确定要抓取的基准分支：' + base);
   return splitRemoteRef(root, full);
@@ -268,7 +302,7 @@ function mergeQueued(opts, config, notes) {
     if (!result.ok) throw new Error(`git ${args[0]} 失败：${failureHint || result.err.trim() || '无法取得结果'}`);
     return result.out.trim();
   };
-  const { remote, branch } = fetchTarget(root, config, run);
+  const { remote, branch } = fetchTarget(root, config, opts.git);
   const fetchUrl = () => run(['remote', 'get-url', remote], '无法读取抓取远端的地址');
   const initialUrl = fetchUrl();
   const boundRepo = githubRepo(initialUrl);
@@ -380,14 +414,18 @@ if (isMain(import.meta.url)) {
     for (const l of ciLines(res.ci)) console.log(l);
     for (const n of res.notes) console.log(n);
     if (res.ok) {
-      console.log(`已合并 PR #${pr}（${method}，最终提交 ${res.head.slice(0, 12)}），远端分支已删除`);
+      console.log(`已合并 PR #${pr}（${method}，最终提交 ${res.head.slice(0, 12)}）`);
       process.exit(0);
     }
-    console.error(`合并入口未通过，未合并 PR #${pr}：`);
+    if (res.pending) {
+      console.log(`PR #${pr} 已受理、待合并，请保留分支`);
+      process.exit(2);
+    }
+    console.error(`合并入口未通过，PR #${pr}：`);
     for (const p of res.problems) console.error(`  - ${p}`);
     process.exit(1);
   } catch (e) {
-    console.error(`合并入口出错，未合并：${e.message}`);
+    console.error(`合并入口出错：${e.message}`);
     process.exit(1);
   }
 }

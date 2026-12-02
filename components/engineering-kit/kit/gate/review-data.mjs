@@ -65,7 +65,7 @@ export function validateReviewData(data, { sections = [], flow, minChars = 0 } =
   choice(data.risk, 'risk', ['low', 'high']);
   for (const k of ['reviewedCommit', 'reviewedBase']) {
     if (flow !== 'pr' && data[k] === null) continue;
-    if (typeof data[k] !== 'string' || !/^[0-9a-f]{40}$/.test(data[k])) errors.push(`${k} 须为 40 位小写十六进制提交号`);
+    if (typeof data[k] !== 'string' || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(data[k])) errors.push(`${k} 须为 40 或 64 位小写十六进制提交号`);
   }
   if ('unreviewedFiles' in data) {
     if (!Array.isArray(data.unreviewedFiles)) errors.push('unreviewedFiles 须为数组');

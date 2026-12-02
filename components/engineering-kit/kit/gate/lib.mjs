@@ -693,13 +693,13 @@ function checkInfo(c) {
  * 运行中等结论就不通过；至少一份成功、其余只有跳过或中性的算成功；全是跳过或中性的，必需检查不通过，非必需检查放行。
  * 不同工作流里的同名检查各算一组，不互相抵：必需检查名出现在几个工作流里，每一组都要满足。
  * 列出的必需检查在 PR 上一项都找不到（没有运行或改了名）按未通过，提示里列出本次看到的检查名，便于改正配置。一项检查都没有视为未通过。
- * pending 和 failed 分别列出进行中和失败的单项；problems 是未通过的原因（空数组表示通过），passed 是成功的检查（{ name, label, required }），
+ * awaitingReports 表示只有检查未上报这一项阻碍。pending 和 failed 分别列出进行中和失败的单项；problems 是未通过的原因（空数组表示通过），passed 是成功的检查（{ name, label, required }），
  * skipped 是被放行的跳过或中性的非必需检查（{ name, label, result }），供合并入口分开报告；name 是检查名（与必需检查名同一写法），
  * label 是报告里的显示名：同名的检查分在几组时带上工作流名或种类，便于分辨，否则与 name 相同。
  */
 export function ciStatus(checks, requiredChecks = []) {
   if (!Array.isArray(checks) || checks.length === 0) {
-    return { problems: ['PR 上没有任何 CI 检查（视为未通过；没有 CI 的项目应使用 pre-push 流程）'], passed: [], skipped: [], pending: [], failed: [] };
+    return { problems: ['PR 上没有任何 CI 检查（视为未通过；没有 CI 的项目应使用 pre-push 流程）'], passed: [], skipped: [], pending: [], failed: [], awaitingReports: true };
   }
   const listed = requiredChecks.length > 0;
   const groups = new Map(); // 种类、工作流名加检查名 → 同组的各份检查，保持首次出现的顺序
@@ -737,12 +737,13 @@ export function ciStatus(checks, requiredChecks = []) {
       skipped.push({ name, label, result: [...new Set(runs.map((r) => r.result))].join('、') });
     }
   }
-  const names = [...new Set(checks.map((c) => checkInfo(c).name))];
-  const seen = names.join('、');
-  for (const n of requiredChecks) {
-    if (!names.includes(n)) problems.push(`必需检查没有出现在 PR 上：${n}（没有运行，或检查改了名；按检查运行的 job 名或提交状态的 context 比对，本次 PR 上的检查名：${seen}）`);
+  const seen = [...groupsByName.keys()].join('、');
+  const missing = requiredChecks.filter((name) => !groupsByName.has(name));
+  const awaitingReports = problems.length === 0 && missing.length > 0;
+  for (const n of missing) {
+    problems.push(`必需检查没有出现在 PR 上：${n}（没有运行，或检查改了名；按检查运行的 job 名或提交状态的 context 比对，本次 PR 上的检查名：${seen}）`);
   }
-  return { problems, passed, skipped, pending, failed };
+  return { problems, passed, skipped, pending, failed, awaitingReports };
 }
 
 /**
@@ -822,9 +823,10 @@ export function waitForCi({ root, pr, gh = defaultGh, requiredChecks, minutes = 
     if (head !== expectHead) return stop('head-changed', [`最终提交已变化：等待的提交 ${expectHead.slice(0, 12)}，当前提交 ${head.slice(0, 12)}`]);
     if (st.ci.failed.length) return stop('failed', st.ciProblems);
     if (!st.ciProblems.length) return { ok: true, head, st, reason: null, lines: [progress] };
-    if (!st.ci.pending.length && !(empty && elapsed < emptyGraceMs)) return stop('blocked', st.ciProblems);
+    const { awaitingReports } = st.ci;
+    if (!st.ci.pending.length && (!awaitingReports || elapsed >= emptyGraceMs)) return stop('blocked', st.ciProblems);
     if (elapsed >= limit) return stop('timeout', [`等待 CI 超时：${progress}`]);
-    sleep(Math.min(pollMs, limit - elapsed, empty ? emptyGraceMs - elapsed : Infinity));
+    sleep(Math.min(pollMs, limit - elapsed, awaitingReports ? emptyGraceMs - elapsed : Infinity));
   }
 }
 
@@ -1059,6 +1061,44 @@ function legacyPrLockProblem(root, no, label) {
   return lockError('EK_LOCK_LEGACY', `${label}：发现 0.9.x 及更早版本套件的锁目录 ${found.join('、')}，同一仓库还有工作树在用旧版套件。新版不与旧版混用：先把同一仓库的各工作树都升级到当前版本，确认没有旧版套件进程在运行后删除这些目录再重试`);
 }
 
+/** 读登记历史，除空行外每行都必须是 JSON 对象。 */
+export function readLog(file) {
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, 'utf8').split('\n').flatMap((line, i) => {
+    if (!line.trim()) return [];
+    try {
+      const value = JSON.parse(line);
+      if (value !== null && typeof value === 'object' && !Array.isArray(value)) return [value];
+    } catch { /* 统一报告文件名与物理行号 */ }
+    throw new Error(`${file}:${i + 1} 不是合法的登记记录`);
+  });
+}
+
+/** 在 PR 锁内完成中断的改名。仅恢复内容与同种最后一条持久化登记完全相符的暂存快照。 */
+function recoverPrSnapshots(root, no) {
+  const log = prLogFile(root, no);
+  const dir = path.dirname(log);
+  const staged = fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isFile() &&
+    /^(code|consistency|close)\.json\.[a-f0-9-]{36}\.tmp$/.test(e.name));
+  if (!staged.length) return;
+  let history;
+  try {
+    history = readLog(log);
+  } catch (error) {
+    throw new Error(error.message + '。暂存快照仍保留未动。请核对最后一行是否为写入中断的残片；确认后先备份该日志，再删去残片行重试。不得删除既有完整历史。', { cause: error });
+  }
+  for (const { name } of staged) {
+    const kind = name.split('.')[0];
+    const latest = history.findLast((r) => r.kind === kind);
+    const tmp = path.join(dir, name);
+    if (latest && fs.readFileSync(tmp, 'utf8') === JSON.stringify(latest, null, 2) + '\n') {
+      fs.renameSync(tmp, prRecordFile(root, no, kind));
+    } else {
+      fs.unlinkSync(tmp); // 未追加历史的暂存文件，或已被后续登记取代
+    }
+  }
+}
+
 /** 序列化同一 PR 的同步登记、收口与合并核对（各工作树共用同一把锁）。opts 同 withLock。 */
 export function withPrLock(root, pr, fn, opts = {}) {
   const no = prNumber(pr);
@@ -1067,6 +1107,7 @@ export function withPrLock(root, pr, fn, opts = {}) {
   return withLock(root, `pr-${no}`, () => {
     const legacy = legacyPrLockProblem(root, no, label);
     if (legacy) throw legacy;
+    recoverPrSnapshots(root, no);
     return fn();
   }, label, opts);
 }

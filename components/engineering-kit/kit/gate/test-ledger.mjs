@@ -178,8 +178,8 @@ export function layerOf(file, testLayers = []) {
 
 /** 将同一次运行的报告汇成每文件一条；无法解析的报告另记命令级结果。 */
 export function buildEntries({ reports, exitCode, source, commit, mode, os, changed, testLayers,
-  testReportsConfigured, at, runId, root = process.cwd() }) {
-  const common = { schema: SCHEMA, at, runId, source, commit, mode, os, changed };
+  testReportsConfigured, at, runId, workspace, root = process.cwd() }) {
+  const common = { schema: SCHEMA, at, runId, source, commit, mode, os, changed, ...(workspace && { workspace }) };
   const command = (note) => ({ ...common, ...counters(null), layer: '未分层', result: exitCode === 0 ? 'pass' : 'fail', note });
   if (!testReportsConfigured) return [command('未配置 testReports')];
   if (!reports.length) return [command('未找到 JUnit 报告')];
@@ -288,11 +288,14 @@ export function buildReport(entries, { now = Date.now(), sinceDays = null, stale
   // 只有整份台账一条都没有、又没给测试文件清单时才算“没有数据”；有历史而窗口里没有，按 windowEmpty 照常出报告
   if (!entries.length && testFiles === null) return { empty: true };
   const byFile = new Map(), byLayer = new Map();
-  const commandLevel = { count: 0, notes: Object.create(null) };
+  const commandLevel = { count: 0, notes: Object.create(null), noteResults: Object.create(null), results: { pass: 0, fail: 0, skip: 0 } };
   const unattributed = { count: 0, pass: 0, fail: 0, skip: 0 };
   for (const { file, layer, result, note } of recent) {
     if (file === null) {
       commandLevel.count++;
+      commandLevel.results[result]++;
+      const byResult = commandLevel.noteResults[note] ??= { pass: 0, fail: 0, skip: 0 };
+      byResult[result]++;
       commandLevel.notes[note] = (commandLevel.notes[note] ?? 0) + 1;
       continue;
     }
@@ -334,7 +337,10 @@ export function formatReport(report) {
   section('各层测试', report.layers.map((l) => `${l.name}：${l.files} 个文件，运行 ${l.runs} 次，失败 ${l.failures} 次，失败率 ${(l.failureRate * 100).toFixed(1)}%`));
   if (report.untriggered) section('长期未运行', report.untriggered);
   if (report.unattributed?.count) lines.push(`未归属文件的记录 ${report.unattributed.count} 条（通过 ${report.unattributed.pass}、失败 ${report.unattributed.fail}、跳过 ${report.unattributed.skip}）：报告里的用例找不到对应的测试文件，检查 JUnit 的 file 属性或 testsuite 名称`);
-  section(`命令级记录 ${report.commandLevel.count} 条`, Object.entries(report.commandLevel.notes).map(([note, n]) => `${note}：${n} 条`));
+  const command = report.commandLevel;
+  const counts = (r) => r ? `（通过 ${r.pass}、失败 ${r.fail}、跳过 ${r.skip}）` : '';
+  section(`命令级记录 ${command.count} 条${counts(command.results)}`, Object.entries(command.notes).map(([note, n]) =>
+    `${note}：${n} 条${counts(command.noteResults?.[note])}`));
   return lines.join('\n');
 }
 
@@ -480,12 +486,12 @@ export function collectReports(root, config, before) {
  * 锁被占用或条目不合格时报错，由调用方处理（闸门降为警告）。commit 由调用方给出测试开始时的提交，不给时取当前 HEAD。
  */
 export function recordTests({ root, config, patterns = config.testReports, startedAt, exitCode, source = 'local',
-  commit, mode = 'full', os: system = { linux: 'linux', win32: 'windows', darwin: 'macos' }[process.platform] ?? null,
+  commit, workspace, mode = 'full', os: system = { linux: 'linux', win32: 'windows', darwin: 'macos' }[process.platform] ?? null,
   changed = [], runId, out, batches }) {
   const defaultId = source === 'ci' && process.env.GITHUB_RUN_ID
     ? `ci-${process.env.GITHUB_RUN_ID}-${process.env.GITHUB_RUN_ATTEMPT ?? 1}-${system}` : `${source}-${randomUUID()}`;
   const confine = patterns === config.testReports;
-  const common = { root, testReportsConfigured: patterns.length > 0, testLayers: config.testLayers, source,
+  const common = { root, testReportsConfigured: patterns.length > 0, testLayers: config.testLayers, source, workspace,
     commit: commit === undefined ? headInfo(root).headSha : commit, mode, os: system, changed, at: new Date().toISOString(), runId: runId ?? defaultId };
   // batches：每个测试命令（分组）结束时各自采集的报告和退出码；各分组写同一个报告路径时，前面分组的用例不会被后面覆盖
   const entries = batches

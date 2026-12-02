@@ -13,7 +13,7 @@ import { DEPENDENCY_FILES, POLICY_KEYS, loadConfig, parseStatusZ, readRecord, wr
 import { mergePr } from '../gate/merge.mjs';
 import { recordReview } from '../gate/review.mjs';
 import { verify } from '../gate/verify.mjs';
-import { commitAll, failingData, featureRepo, git, read, reportFile, reviewData, reviewDataFile, SRC_HEADER, TEST_CONFIG, tmpRepo, write } from './helpers.mjs';
+import { mergedPrGh, commitAll, failingData, featureRepo, git, read, reportFile, reviewData, reviewDataFile, SRC_HEADER, TEST_CONFIG, tmpRepo, write } from './helpers.mjs';
 
 /** 合格的复审数据（ek-review/1）的两节文字：合计超过测试配置的最少字数（60 字）。 */
 const SECTIONS = { 范围: '读了 dedup 函数、调用方和对应测试，确认改动范围与说明一致。', 作者的验证: '核对了作者给出的测试输出，边界条件（空数组、重复项）均有覆盖，没有重跑。' };
@@ -309,21 +309,12 @@ test('复审轮次（pre-push）：已有 3 个提交登记过 fail 后，在新
 
 /** 打开的 PR、CI 全过；head 可变（模拟 PR 又推了新提交）。 */
 function ghFor(state) {
-  const calls = [];
-  const gh = (args) => {
-    calls.push(args);
-    if (args[1] === 'view') {
-      const view = {
-        state: 'OPEN',
-        headRefOid: state.head,
-        statusCheckRollup: [{ __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'SUCCESS' }],
-        files: (state.files || ['src/dedup.ts']).map((p) => ({ path: p })),
-      };
-      return { status: 0, stdout: JSON.stringify(view), stderr: '' };
-    }
-    return { status: 0, stdout: '', stderr: '' };
-  };
-  gh.calls = calls;
+  const gh = mergedPrGh(() => ({
+    state: 'OPEN', baseRefName: 'main',
+    headRefOid: state.head,
+    statusCheckRollup: [{ __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+    files: (state.files || ['src/dedup.ts']).map((p) => ({ path: p })),
+  }));
   gh.state = state;
   return gh;
 }
