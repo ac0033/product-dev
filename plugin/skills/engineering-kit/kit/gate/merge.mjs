@@ -4,11 +4,12 @@
 // 一致性审有 pass 或延期（defer）记录；两份记录针对最终提交或满足沿用条件。两种审查的 accept（报告不通过、用户已知情并决定接受风险）
 // 同样放行，输出写明“按用户决定接受风险放行”。旧记录只在第一父链上逐步核对后沿用：三种记录都认干净合入主干；
 // 代码复审与收口还允许纯文档提交。无法验证时按过期处理。改名按旧路径删除加新路径新增计。
-// 只改文档的 PR（本地算出的基准提交到最终提交之间的全部文件在 reviewIgnore 之内，本地没有最终提交时按含代码处理，
-// 与闸门同一口径：reviewFlow、reviewIgnore 等判定策略取基准提交上的配置，项目配置、豁免表和 scripts/engineering/** 永远不算文档）
-// 按分档不做审查，只核对 PR 打开与 CI 全过。开启轮次收口时，普通双审未通过则在同一把 PR 锁内重新核对已登记的收口及当前提交。全部满足才执行
+// 只改文档的 PR 只免双审记录，仍须核对实时目标分支、打开状态与 CI。基准分支解析失败直接报错。
+// 分类时本地缺最终提交或算不出共同提交，按含代码处理。只改文档要求基准提交到最终提交的全部文件在 reviewIgnore 之内。
+// 与闸门同一口径：reviewFlow、reviewIgnore 等判定策略取基准提交上的配置，项目配置、豁免表和 scripts/engineering/** 永远不算文档。
+// 开启轮次收口时，普通双审未通过则在同一把 PR 锁内重新核对已登记的收口及当前提交。全部满足才执行
 // gh pr merge --match-head-commit（核对之后再有人推送，GitHub 会拒绝合并），默认 squash 并请求删除远端分支。
-// 所有合并入口都在 PR 锁内核对实时目标分支。命令成功后重读状态：MERGED 退出 0，OPEN 已受理、待合并，退出 2，调用方须保留分支；失败或无法确认退出 1。
+// 合并命令返回后核对状态、最终提交与目标分支。确认本次合并退出 0；命令成功且仍 OPEN 退出 2（已受理、待合并，请保留分支）；失败或无法确认退出 1。
 // --wait-ci 在 PR 锁外等 CI；--update 核对抓取的仓库和目标分支、绑定预期头更新，按每轮抓取的主干策略等 CI，
 // 队列只显示已识别的 GitHub 仓库名，地址无法解析时记录未核验的原因。队列最多三轮；最终在 PR 锁内复核队列已确认的目标分支与提交。
 // 用法：node scripts/engineering/gate/merge.mjs <PR> [--method squash|merge|rebase] [--wait-ci[=分钟]] [--update]
@@ -72,10 +73,11 @@ function readPrRecord(root, pr, kind) {
 }
 
 /**
- * 核对并合并 PR。返回 { ok, problems, notes, head, ci }：ok 为 true 表示已确认 MERGED，pending 为 true 表示已受理、待合并；notes 是放行时要写明的说明
+ * 核对并合并 PR。返回 { ok, problems, notes, head, ci, pending? }：ok 为 true 表示已确认合并的头与目标分支，pending 为 true 表示已受理、待合并；notes 是放行时要写明的说明
  * （按用户决定接受风险放行、沿用只改文档之前的代码复审记录、本地判断不了是否只改文档的原因）；
  * ci 是 ciStatus 的结果，其中 passed（成功的检查）与 skipped（被放行的跳过或中性的非必需检查）由命令行分开报告。
- * expectBaseRef 是队列核对的目标分支，与 expectHead 一起在 PR 锁内复核。项目未启用 pr 流程、参数不合法、gh 失败时抛错。
+ * expectBaseRef 是队列核对的目标分支，与 expectHead 一起在 PR 锁内复核。请求前的参数、配置或查询异常抛错。请求本身报错时仍重读 PR；重读失败或仍未合并时抛原错误。
+ * 请求成功后无法确认状态，或已合并但身份不符时返回 problems；错误退出但已确认本次合并时返回 ok 并在 notes 提示手动清理。
  */
 export function mergePr({ root, pr, method = 'squash', gh = defaultGh, expectHead, baseTip, expectBaseRef }) {
   // 排队后 PR 已包含刚抓取的主干，分叉点就是 baseTip；本地工作树的分叉点可能仍停在更新前。
@@ -142,17 +144,33 @@ function mergeLocked(root, no, gh, config, method, expectHead, expectBaseRef) {
     }
   }
   if (problems.length > 0) return { ok: false, problems, notes, head: st.head, ci: st.ci };
-  runGh(gh, ['pr', 'merge', no, `--${method}`, '--match-head-commit', st.head, '--delete-branch'], root);
-  const result = { ok: false, problems: [], notes, head: st.head, ci: st.ci };
+  let requestError;
   try {
-    const state = JSON.parse(runGh(gh, ['pr', 'view', no, '--json', 'state'], root))?.state;
-    if (state === 'MERGED') return { ...result, ok: true };
-    if (state === 'OPEN') return { ...result, pending: true };
-    result.problems.push('合并请求已提交，无法确认已合并，PR 状态为 ' + (state ?? '（缺失）'));
-  } catch (e) {
-    result.problems.push('合并请求已提交，读取 PR 状态失败：' + e.message);
+    runGh(gh, ['pr', 'merge', no, `--${method}`, '--match-head-commit', st.head, '--delete-branch'], root);
+  } catch (error) {
+    requestError = error;
   }
-  return result;
+  const result = { ok: false, problems: [], notes, head: st.head, ci: st.ci };
+  let confirmation;
+  try {
+    confirmation = JSON.parse(runGh(gh, ['pr', 'view', no, '--json', 'state,headRefOid,baseRefName'], root));
+  } catch (error) {
+    if (requestError) throw requestError;
+    return { ...result, problems: ['合并请求已提交，读取 PR 状态失败：' + error.message] };
+  }
+  if (confirmation?.state === 'MERGED') {
+    if (confirmation.headRefOid !== st.head || confirmation.baseRefName !== target) {
+      return { ...result, problems: ['PR 已合并，但无法确认是本次核对的版本：最终提交或目标分支缺失或不符'] };
+    }
+    if (requestError) {
+      const firstLine = requestError.message.split(/\r?\n/, 1)[0];
+      notes.push('合并已发生，命令返回错误（多为分支清理失败）：' + firstLine + '，需手动清理分支');
+    }
+    return { ...result, ok: true };
+  }
+  if (requestError) throw requestError;
+  if (confirmation?.state === 'OPEN') return { ...result, pending: true };
+  return { ...result, problems: ['合并请求已提交，无法确认已合并，PR 状态为 ' + (confirmation?.state ?? '（缺失）')] };
 }
 
 /** CI 结果的报告行：成功的检查一行（标明必需与否），被放行的跳过或中性的非必需检查另起一行，不与成功项混在一起。 */

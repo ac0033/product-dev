@@ -161,6 +161,54 @@ test('升级核实 M3：干净合入主干后把发现文件恢复到失败版�
   assert.match(msgOf(result), /修复差异/);
 });
 
+// 失败时定位文件与主干独立修改同一行，第二个文件用于验证白名单判定。
+function failedFiles() {
+  const { root, main } = rcRepo({ maxReviewRounds: 1 });
+  const located = 'src/dedup.ts';
+  const other = 'src/other.ts';
+  for (const file of [located, other]) write(root, file, 'B\n');
+  commitAll(root, '失败版本 B');
+  const failed = headOf(root);
+  must(reg(root, 'code', 'fail', failed, [M()]));
+  must(reg(root, 'consistency', 'pass', failed));
+  return { root, main, failed, located, other };
+}
+
+test('首轮 M1：连续干净合入的趋同和撤销既不算修复证据也不越过白名单', async () => {
+  const { root, main, failed, located, other } = failedFiles();
+  for (const source of [failed, main]) {
+    git(root, ['switch', 'main']);
+    git(root, ['restore', '--source', source, '--staged', '--worktree', '--', located, other]);
+    commitAll(root, '主干采用 ' + source);
+    git(root, ['switch', 'feat']);
+    git(root, ['merge', '--no-ff', '--no-edit', 'main']);
+  }
+  must(await writeRisks(root, headOf(root)));
+  commitAll(root, 'risks');
+  const before = logRows(root).length;
+  const result = await closeRound(root, headOf(root));
+  assertCloseRefused(root, result, before);
+  assert.match(msgOf(result), /src\/dedup\.ts.*不在修复差异/);
+  assert.doesNotMatch(msgOf(result), /白名单外/);
+});
+
+test('首轮 M1：实际合并干净，对照树冲突须拒绝收口并指向完整复审', async () => {
+  const { root, located } = failedFiles();
+  for (const branch of ['feat', 'main']) {
+    git(root, ['switch', branch]);
+    write(root, located, 'C\n');
+    commitAll(root, '改为 C');
+  }
+  git(root, ['switch', 'feat']);
+  git(root, ['merge', '--no-ff', '--no-edit', 'main']);
+  must(await writeRisks(root, headOf(root)));
+  commitAll(root, 'risks');
+  const before = logRows(root).length;
+  const result = await closeRound(root, headOf(root));
+  assertCloseRefused(root, result, before);
+  assert.match(msgOf(result), /失败提交.*主干.*对照树.*冲突.*完整复审/);
+});
+
 // ---------- A11 默认关闭 ----------
 
 test('A11 roundClosure 默认 off：满 2 轮后新提交登记要 --user-decision（与旧行为一致），close 不可用', async () => {
@@ -243,7 +291,7 @@ test('A6 两轮收齐都只有中级：新提交上 pass 被拒（指向 close�
   assert.match(m.notes.join('|'), /收口/);
   assert.deepEqual(gh.calls.slice(-2), [
     ['pr', 'merge', '7', '--squash', '--match-head-commit', head, '--delete-branch'],
-    ['pr', 'view', '7', '--json', 'state'],
+    ['pr', 'view', '7', '--json', 'state,headRefOid,baseRefName'],
   ]);
 });
 
@@ -655,7 +703,7 @@ test('W5 W1 被拒后由用户决定对最终提交登记两份 pass（带 userD
   assert.equal(m.ok, true, m.problems.join(' / '));
   assert.deepEqual(gh.calls.slice(-2), [
     ['pr', 'merge', '7', '--squash', '--match-head-commit', head, '--delete-branch'],
-    ['pr', 'view', '7', '--json', 'state'],
+    ['pr', 'view', '7', '--json', 'state,headRefOid,baseRefName'],
   ]);
 });
 

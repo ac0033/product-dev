@@ -95,6 +95,26 @@ test('S5 登记 pass：记录有 risk、reviewedBase、coverage full、dataSha�
   assert.equal(readRecord(root, 'review.json'), null, 'pr 流程不写工作区的 review.json');
 });
 
+test('首轮 M4：日志末行是残片时保留暂存和历史，给出按行恢复指引', () => {
+  const { root } = prRepo();
+  const dir = prDir(root);
+  fs.mkdirSync(dir, { recursive: true });
+  const log = path.join(dir, 'log.jsonl');
+  const tmp = path.join(dir, 'code.json.00000000-0000-4000-8000-000000000001.tmp');
+  const history = '{"kind":"code"}\n{"kind":';
+  const snapshot = '{"kind":"code"}\n';
+  fs.writeFileSync(log, history);
+  fs.writeFileSync(tmp, snapshot);
+  assert.throws(() => withPrLock(root, '7', () => assert.fail('不得进入登记')), e => {
+    assert.ok(e.message.includes(log + ':2'), e.message);
+    for (const part of [/暂存快照.*保留/, /最后一行.*中断.*残片/, /备份.*删.*残片.*重试/, /不得删除.*完整历史/]) assert.match(e.message, part);
+    return true;
+  });
+  assert.equal(fs.readFileSync(log, 'utf8'), history);
+  assert.equal(fs.readFileSync(tmp, 'utf8'), snapshot);
+  assert.equal(hasRecord(root), false);
+});
+
 test('升级核实 M9：追加历史后进程终止，下次取 PR 锁补齐快照且不重复计轮', () => {
   const { root, main } = prRepo({ roundClosure: 'fix-and-record' });
   const head = addCommit(root, 1);
@@ -245,7 +265,7 @@ test('H7 合并入口：代码复审记录是 partial 或缺 coverage（旧记�
   assert.equal(res.ok, true, JSON.stringify(res.problems));
   assert.deepEqual(gh.calls.slice(-2), [
     ['pr', 'merge', '7', '--squash', '--match-head-commit', head, '--delete-branch'],
-    ['pr', 'view', '7', '--json', 'state'],
+    ['pr', 'view', '7', '--json', 'state,headRefOid,baseRefName'],
   ]);
 });
 
@@ -652,7 +672,7 @@ test('L3 残留的引用锁文件挡住登记和合并时如实报错、不登�
   assert.equal(m.ok, true, JSON.stringify(m.problems));
   assert.deepEqual(gh.calls.slice(-2), [
     ['pr', 'merge', '7', '--squash', '--match-head-commit', head, '--delete-branch'],
-    ['pr', 'view', '7', '--json', 'state'],
+    ['pr', 'view', '7', '--json', 'state,headRefOid,baseRefName'],
   ]);
 });
 

@@ -299,7 +299,7 @@ test('验收 5：两项审查都 pass、提交一致、CI 全过时合并，并�
   assert.equal(res.ok, true, JSON.stringify(res.problems));
   assert.deepEqual(gh.calls.slice(-2), [
     ['pr', 'merge', '7', '--squash', '--match-head-commit', HEAD, '--delete-branch'],
-    ['pr', 'view', '7', '--json', 'state'],
+    ['pr', 'view', '7', '--json', 'state,headRefOid,baseRefName'],
   ]);
 });
 
@@ -314,7 +314,7 @@ test('验收 5（延期）：一致性审为写明理由的 defer 时也可合�
   assert.equal(mergePr({ root, pr: '7', method: 'rebase', gh }).ok, true);
   assert.deepEqual(gh.calls.slice(-2), [
     ['pr', 'merge', '7', '--rebase', '--match-head-commit', HEAD, '--delete-branch'],
-    ['pr', 'view', '7', '--json', 'state'],
+    ['pr', 'view', '7', '--json', 'state,headRefOid,baseRefName'],
   ]);
   assert.throws(() => mergePr({ root, pr: '7', method: 'fast-forward', gh }), /合并方式/);
 });
@@ -455,7 +455,7 @@ test('只改文档的 PR：没有任何审查记录、CI 全过时合并；CI �
   assert.equal(res.ok, true, JSON.stringify(res.problems));
   assert.deepEqual(gh.calls.slice(-2), [
     ['pr', 'merge', '7', '--squash', '--match-head-commit', head, '--delete-branch'],
-    ['pr', 'view', '7', '--json', 'state'],
+    ['pr', 'view', '7', '--json', 'state,headRefOid,baseRefName'],
   ]);
 
   const red = fakeGh(prView({ files: docs, head, checks: [...GREEN, { __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'FAILURE' }] }));

@@ -18,8 +18,21 @@ const step = (n) => fs.readFileSync(new URL('../rules/AGENTS.block.md', import.m
 
 test('升级核实 M1：安装到项目的说明给出首次切换 CI 的取证路径', () => {
   assert.match(step(4), /基准提交/);
-  assert.match(step(4), /云端/);
+  assert.match(step(4), /旧.*`pr`.*受影响.*本机/);
+  assert.match(step(4), /`pre-push`.*全量.*本机.*云端/);
   assert.match(step(4), /推送/);
+});
+
+test('首轮文档：纯文档合并的目标核对、基准解析与 CI 本机记录', () => {
+  const load = (file) => fs.readFileSync(new URL(file, import.meta.url), 'utf8');
+  for (const text of [load('../../references/process.md'), load('../../SKILL.md'), load('../gate/merge.mjs')]) {
+    assert.match(text, /只改文档[^。\n]*双审记录/);
+    assert.match(text, /基准分支解析失败[^。\n]*报错/);
+    assert.match(text, /算不出共同提交[^。\n]*按含代码处理/);
+  }
+  const row = load('../../references/process.md').split('\n').find(line => line.startsWith('| | `ci` |'));
+  assert.match(row, /默认[^。]*静态检查[^。]*不写测试记录。/);
+  assert.match(row, /显式[^。]*--affected[^。]*--full[^。]*写测试记录/);
 });
 
 test('升级核实 L1：安装规则和登记用法给出中高风险参数', () => {

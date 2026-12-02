@@ -1081,7 +1081,12 @@ function recoverPrSnapshots(root, no) {
   const staged = fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isFile() &&
     /^(code|consistency|close)\.json\.[a-f0-9-]{36}\.tmp$/.test(e.name));
   if (!staged.length) return;
-  const history = readLog(log);
+  let history;
+  try {
+    history = readLog(log);
+  } catch (error) {
+    throw new Error(error.message + '。暂存快照仍保留未动。请核对最后一行是否为写入中断的残片；确认后先备份该日志，再删去残片行重试。不得删除既有完整历史。', { cause: error });
+  }
   for (const { name } of staged) {
     const kind = name.split('.')[0];
     const latest = history.findLast((r) => r.kind === kind);
