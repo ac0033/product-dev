@@ -5,11 +5,11 @@
 // 同样放行，输出写明“按用户决定接受风险放行”。旧记录只在第一父链上逐步核对后沿用：三种记录都认干净合入主干；
 // 代码复审与收口还允许纯文档提交。无法验证时按过期处理。改名按旧路径删除加新路径新增计。
 // 只改文档的 PR 只免双审记录，仍须核对实时目标分支、打开状态与 CI。基准分支解析失败直接报错。
-// 分类时本地缺最终提交或算不出共同提交，按含代码处理。只改文档要求基准提交到最终提交的全部文件在 reviewIgnore 之内。
-// 与闸门同一口径：reviewFlow、reviewIgnore 等判定策略取基准提交上的配置，项目配置、豁免表和 scripts/engineering/** 永远不算文档。
+// 分类时本地缺最终提交、算不出共同提交或差异为空，按含代码处理。只改文档要求基准提交到最终提交的全部文件在 reviewIgnore 之内。
+// 与闸门同一口径：reviewFlow、reviewIgnore 等判定策略取基准提交上的配置，项目配置、豁免表、scripts/engineering/** 和风险登记文件永远不算文档。
 // 开启轮次收口时，普通双审未通过则在同一把 PR 锁内重新核对已登记的收口及当前提交。全部满足才执行
 // gh pr merge --match-head-commit（核对之后再有人推送，GitHub 会拒绝合并），默认 squash 并请求删除远端分支。
-// 合并命令返回后核对状态、最终提交与目标分支。确认本次合并退出 0；命令成功且仍 OPEN 退出 2（已受理、待合并，请保留分支）；失败或无法确认退出 1。
+// 合并命令返回后核对状态、最终提交与目标分支。确认本次合并退出 0；命令成功且同一提交和目标分支仍为 OPEN 时退出 2（已受理、待合并，请保留分支）；失败或无法确认退出 1。
 // --wait-ci 在 PR 锁外等 CI；--update 核对抓取的仓库和目标分支、绑定预期头更新，按每轮抓取的主干策略等 CI，
 // 队列只显示已识别的 GitHub 仓库名，地址无法解析时记录未核验的原因。队列最多三轮；最终在 PR 锁内复核队列已确认的目标分支与提交。
 // 用法：node scripts/engineering/gate/merge.mjs <PR> [--method squash|merge|rebase] [--wait-ci[=分钟]] [--update]
@@ -158,8 +158,9 @@ function mergeLocked(root, no, gh, config, method, expectHead, expectBaseRef) {
     if (requestError) throw requestError;
     return { ...result, problems: ['合并请求已提交，读取 PR 状态失败：' + error.message] };
   }
+  const sameIdentity = confirmation?.headRefOid === st.head && confirmation?.baseRefName === target;
   if (confirmation?.state === 'MERGED') {
-    if (confirmation.headRefOid !== st.head || confirmation.baseRefName !== target) {
+    if (!sameIdentity) {
       return { ...result, problems: ['PR 已合并，但无法确认是本次核对的版本：最终提交或目标分支缺失或不符'] };
     }
     if (requestError) {
@@ -169,7 +170,10 @@ function mergeLocked(root, no, gh, config, method, expectHead, expectBaseRef) {
     return { ...result, ok: true };
   }
   if (requestError) throw requestError;
-  if (confirmation?.state === 'OPEN') return { ...result, pending: true };
+  if (confirmation?.state === 'OPEN') {
+    if (sameIdentity) return { ...result, pending: true };
+    return { ...result, problems: ['合并请求已提交，但 PR 的头提交或目标分支已变化，请重新核对'] };
+  }
   return { ...result, problems: ['合并请求已提交，无法确认已合并，PR 状态为 ' + (confirmation?.state ?? '（缺失）')] };
 }
 

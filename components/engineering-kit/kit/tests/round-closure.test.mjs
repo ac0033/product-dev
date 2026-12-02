@@ -209,6 +209,36 @@ test('首轮 M1：实际合并干净，对照树冲突须拒绝收口并指向�
   assert.match(msgOf(result), /失败提交.*主干.*对照树.*冲突.*完整复审/);
 });
 
+test('二轮 M1：干净合入后又手动解决合并冲突，主干变更不能证明发现已修', async () => {
+  const { root } = rcRepo({ maxReviewRounds: 1 });
+  const failed = addCommit(root, 1);
+  must(reg(root, 'code', 'fail', failed, [M()]));
+  must(reg(root, 'consistency', 'pass', failed));
+  git(root, ['switch', 'main']);
+  write(root, 'src/dedup.ts', '// 只有主干改了定位文件\n');
+  commitAll(root, '主干变更定位文件');
+  git(root, ['switch', 'feat']);
+  git(root, ['merge', '--no-ff', '--no-edit', 'main']);
+  const conflict = 'docs/merge-note.md';
+  for (const branch of ['feat', 'main']) {
+    git(root, ['switch', branch]);
+    write(root, conflict, branch + '\n');
+    commitAll(root, '分别新增文档');
+  }
+  git(root, ['switch', 'feat']);
+  assert.throws(() => git(root, ['merge', '--no-ff', '--no-edit', 'main']));
+  assert.equal(git(root, ['diff', '--name-only', '--diff-filter=U']).trim(), conflict);
+  write(root, conflict, '已解决冲突\n');
+  commitAll(root, '人工解决合并冲突');
+  must(await writeRisks(root, headOf(root)));
+  commitAll(root, 'risks');
+  const before = logRows(root).length;
+  const result = await closeRound(root, headOf(root));
+  assertCloseRefused(root, result, before);
+  assert.match(msgOf(result), /合入的主干中含无法核实为干净的合并，无法把主干变更与修复区分，收口不可用，请改走完整复审/);
+  assert.match(msgOf(result), /定位文件 src\/dedup\.ts.*不在修复差异/);
+});
+
 // ---------- A11 默认关闭 ----------
 
 test('A11 roundClosure 默认 off：满 2 轮后新提交登记要 --user-decision（与旧行为一致），close 不可用', async () => {

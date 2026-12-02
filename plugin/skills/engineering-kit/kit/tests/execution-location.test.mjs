@@ -20,6 +20,8 @@ test('升级核实 M1：安装到项目的说明给出首次切换 CI 的取证�
   assert.match(step(4), /基准提交/);
   assert.match(step(4), /旧.*`pr`.*受影响.*本机/);
   assert.match(step(4), /`pre-push`.*全量.*本机.*云端/);
+  assert.match(step(4), /项目配置.*可用全量记录.*改跑全量/);
+  assert.match(step(4), /实际需要全量.*本机.*云端/);
   assert.match(step(4), /推送/);
 });
 
@@ -30,6 +32,12 @@ test('首轮文档：纯文档合并的目标核对、基准解析与 CI 本机�
     assert.match(text, /基准分支解析失败[^。\n]*报错/);
     assert.match(text, /算不出共同提交[^。\n]*按含代码处理/);
   }
+  const skill = load('../../SKILL.md').split('\n').find(line => line.startsWith('执行位置与环境选项'));
+  assert.match(skill, /默认[^。]*静态检查[^。]*不跑测试[^。]*不写测试记录。/);
+  assert.match(skill, /显式[^。]*--affected[^。]*--full[^。]*--force[^。]*本机[^。]*写测试记录/);
+  const header = load('../gate/merge.mjs').split('import fs')[0];
+  assert.match(header, /风险登记文件.*不算文档/);
+  assert.match(header, /差异为空.*按含代码处理/);
   const row = load('../../references/process.md').split('\n').find(line => line.startsWith('| | `ci` |'));
   assert.match(row, /默认[^。]*静态检查[^。]*不写测试记录。/);
   assert.match(row, /显式[^。]*--affected[^。]*--full[^。]*写测试记录/);

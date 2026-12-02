@@ -476,14 +476,20 @@ export function fixDiffLines(root, from, to, diff = repairStats(root, from, to).
     '  ' + displayPath(file) + '：' + (binary ? '二进制' : '+' + add + ' -' + del));
 }
 
-/** 为失败提交补上已验证的主干变更，得到没有本轮修复时的对照树。 */
-function repairBase(root, from, to, config) {
+/** 空数组表示链上没有合并；链不完整或有合并无法验证时返回 null。 */
+function verifiedMainMerges(root, from, to, config) {
   let steps;
-  try { steps = firstParentSteps(root, from, to); } catch { return from; }
+  try { steps = firstParentSteps(root, from, to); } catch { return null; }
   const merges = steps.filter(({ parents }) => parents.length > 1);
-  if (!merges.length) return from;
+  if (!merges.length) return merges;
   const base = resolveBase(root, (config ?? loadConfig(root)).base);
-  if (merges.some(({ sha }) => !cleanMainMerge(root, sha, base).clean)) return from;
+  return merges.every(({ sha }) => cleanMainMerge(root, sha, base).clean) ? merges : null;
+}
+
+/** 为失败提交补上已验证的主干变更，得到没有本轮修复时的对照树。 */
+function repairBase(root, from, merges) {
+  if (!merges) return null;
+  if (!merges.length) return from;
 
   const env = { ...process.env,
     GIT_AUTHOR_NAME: 'engineering-kit', GIT_COMMITTER_NAME: 'engineering-kit',
@@ -506,13 +512,16 @@ function repairBase(root, from, to, config) {
 
 /** 收口按最终树里的净改动列路径和行数；无法构造对照树时拒绝收口。 */
 function repairStats(root, from, to, config) {
-  let baseline;
+  let merges, baseline;
   try {
-    baseline = repairBase(root, from, to, config);
+    merges = verifiedMainMerges(root, from, to, config);
+    baseline = repairBase(root, from, merges);
   } catch (error) {
     return { problem: '无法构造修复对照树：' + error.message };
   }
-  if (!baseline) return { problem: '失败提交与合入的主干在对照树上冲突，收口不可用，请改走完整复审' };
+  if (!baseline) return { problem: merges
+    ? '失败提交与合入的主干在对照树上冲突，收口不可用，请改走完整复审'
+    : '合入的主干中含无法核实为干净的合并，无法把主干变更与修复区分，收口不可用，请改走完整复审' };
   const r = git(root, ['diff', '--no-renames', '--numstat', '-z', baseline, to]);
   if (!r.ok) return { problem: '无法读取最新失败提交到最终提交的修复差异：' + r.err.trim() };
   const files = new Map();

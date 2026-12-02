@@ -115,6 +115,65 @@ test('首轮 M4：日志末行是残片时保留暂存和历史，给出按行�
   assert.equal(hasRecord(root), false);
 });
 
+test('二轮 M3：旧正式快照与残片并存时拦截登记和合并，人工修复后只计一次', () => {
+  const { root, main } = prRepo();
+  const oldHead = addCommit(root, 1);
+  const old = reg(root, data(oldHead, main));
+  assert.equal(old.ok, true, old.message);
+  const dir = prDir(root);
+  const log = path.join(dir, 'log.jsonl');
+  const official = path.join(dir, 'code.json');
+  const previous = fs.readFileSync(official);
+  const history = fs.readFileSync(log);
+  const head = addCommit(root, 2);
+  const report = failData(head, main);
+  const options = { root, pr: '7', kind: 'code', verdict: 'fail', summary: 's', reviewer: 'feature-dev:code-reviewer',
+    reportPath: reviewDataFile(report) };
+  const module = new URL('../gate/review.mjs', import.meta.url).href;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import fs from 'node:fs';
+    import { recordReview } from ${JSON.stringify(module)};
+    const append = fs.appendFileSync;
+    fs.appendFileSync = (file, content, ...rest) => {
+      if (file !== ${JSON.stringify(log)}) return append(file, content, ...rest);
+      append(file, content.slice(0, Math.floor(content.length / 2)));
+      process.exit(73);
+    };
+    const gh = () => ({ status: 0, stdout: JSON.stringify({ state: 'OPEN', headRefOid: ${JSON.stringify(head)}, statusCheckRollup: ${JSON.stringify(GREEN)} }) });
+    recordReview({ ...${JSON.stringify(options)}, gh });
+  `], { cwd: root, encoding: 'utf8' });
+  assert.equal(child.status, 73, child.stderr);
+  const temps = fs.readdirSync(dir).filter(name => name.startsWith('code.json.') && name.endsWith('.tmp'));
+  assert.equal(temps.length, 1);
+  const staged = path.join(dir, temps[0]);
+  const pending = fs.readFileSync(staged);
+  assert.equal(JSON.parse(pending).headSha, head);
+  const damaged = fs.readFileSync(log);
+  assert.deepEqual(damaged.subarray(0, history.length), history);
+  assert.throws(() => JSON.parse(damaged.subarray(history.length)), SyntaxError);
+  const gh = fakeGh(head);
+  const retry = () => recordReview({ ...options, gh });
+  for (const action of [retry, () => mergePr({ root, pr: '7', gh })]) {
+    assert.throws(action, /log\.jsonl:2.*暂存快照.*备份.*残片/);
+    assert.equal(gh.calls.length, 0);
+    assert.deepEqual(fs.readFileSync(log), damaged);
+    assert.deepEqual(fs.readFileSync(staged), pending);
+    assert.deepEqual(fs.readFileSync(official), previous);
+  }
+
+  const backup = log + '.bak';
+  fs.copyFileSync(log, backup);
+  fs.truncateSync(log, damaged.lastIndexOf(10) + 1);
+  assert.deepEqual(fs.readFileSync(log), history);
+  const result = retry();
+  assert.equal(result.ok, true, result.message);
+  assert.match(result.message, /第 1 轮/);
+  assert.deepEqual(LIB.readLog(log), [old.record, result.record]);
+  assert.deepEqual(latest(root), result.record);
+  assert.equal(fs.existsSync(staged), false);
+  assert.deepEqual(fs.readFileSync(backup), damaged);
+});
+
 test('升级核实 M9：追加历史后进程终止，下次取 PR 锁补齐快照且不重复计轮', () => {
   const { root, main } = prRepo({ roundClosure: 'fix-and-record' });
   const head = addCommit(root, 1);

@@ -57,7 +57,7 @@ test('M8：合并后重读远端，退出码区分已合并、已受理与无法
   const { root, head } = ciPrRepo();
   await reviews(root, head);
   for (const [response, code, message] of [
-    ['{"state":"OPEN"}', 2, /已受理、待合并/], [JSON.stringify({ state: 'MERGED', headRefOid: head, baseRefName: 'main' }), 0, /已合并 PR/],
+    [JSON.stringify({ state: 'OPEN', headRefOid: head, baseRefName: 'main' }), 2, /已受理、待合并/], [JSON.stringify({ state: 'MERGED', headRefOid: head, baseRefName: 'main' }), 0, /已合并 PR/],
     ['{"state":"CLOSED"}', 1, /CLOSED/], ['{}', 1, /状态/], ['invalid', 1, /状态/],
   ]) {
     const cli = ciCli(root, 'merge', ['7'], [ciView(head)], { env: { EK_TEST_MERGE_CONFIRM: response } });
@@ -65,6 +65,22 @@ test('M8：合并后重读远端，退出码区分已合并、已受理与无法
     assert.match(cli.message, message);
     if (code !== 0) assert.doesNotMatch(cli.message, /已合并 PR|远端分支已删除/);
     assert.deepEqual(cli.calls.slice(-2).map(c => c.args[1]), ['merge', 'view']);
+  }
+});
+
+test('二轮 M2：仅身份匹配的 OPEN 回包可报告待合并', async () => {
+  const { root, head } = ciPrRepo();
+  await reviews(root, head);
+  for (const [identity, code] of [
+    [{ headRefOid: head, baseRefName: 'main' }, 2],
+    [{ headRefOid: 'b'.repeat(40), baseRefName: 'main' }, 1],
+    [{ headRefOid: head, baseRefName: 'release' }, 1], [{ baseRefName: 'main' }, 1], [{ headRefOid: head }, 1],
+  ]) {
+    const response = JSON.stringify({ state: 'OPEN', ...identity });
+    const cli = ciCli(root, 'merge', ['7'], [ciView(head)], { env: { EK_TEST_MERGE_CONFIRM: response } });
+    assert.equal(cli.status, code, cli.message);
+    assert.match(cli.message, code === 2 ? /已受理、待合并/ : /合并请求已提交，但 PR 的头提交或目标分支已变化，请重新核对/);
+    if (code === 1) assert.doesNotMatch(cli.message, /已受理、待合并/);
   }
 });
 
