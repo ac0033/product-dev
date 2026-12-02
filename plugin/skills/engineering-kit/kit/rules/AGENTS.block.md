@@ -7,8 +7,8 @@
 1. 开工：从最新主干新建分支；列出分支与工作树，确认没有遗留的未提交改动。
 2. 方案：中高风险（跨模块、新接口、数据库结构、权限、费用、服务器配置）先澄清并取得确认，写功能契约（docs/_templates/feature-contract.md）。
 3. 开发：测试先行；源文件要有业务注释；新顶层目录须在白名单内。
-4. 闸门：`node scripts/engineering/gate/gate.mjs` 通过后，才复审或推送（配了测试分组的，修改中可加 `--affected` 只跑受影响的分组，`pre-push` 流程最终推送前跑一次全量；`modules.gate.fullTests` 为 `ci` 时全量交给 CI，闸门只做静态检查）。复审流程看 engineering.config.json 的 `modules.gate.reviewFlow`（`pre-push` 默认，或 `pr`）。
-5. 复审（独立复审者：宿主子代理、外部执行器，或宿主没有子代理时用户另开的全新会话）：`pre-push` 在推送前做，`node scripts/engineering/gate/review.mjs pass --reviewer <名> --report <复审数据 JSON> --summary "<一句话>"`；`pr` 对 PR 做代码复审和一致性审（只改文档的 PR 不审；复审可以与 CI 并行开始；CI 全部通过后才登记、合并），同一命令加 `--pr <编号> --kind code|consistency`（可延期的一致性审用 `defer --pr <编号> --kind consistency --reason "<理由>"`）；已审满轮次上限仍需再审的，向用户说明后带 `--user-decision "<用户的决定及出处>"` 登记，用户决定接受问题的登记 `accept`。
+4. 闸门：`node scripts/engineering/gate/gate.mjs` 通过后，才复审或推送（配了测试分组的，修改中可加 `--affected` 只跑受影响的分组，`pre-push` 流程最终推送前跑一次全量；`modules.gate.fullTests` 为 `ci` 时全量交给 CI，闸门只做静态检查）。首次从本地全量切换到 CI 的 PR 仍按基准提交的策略执行。可沿用符合旧策略的通过记录；缺少记录且本机不能跑全量时，在获准的云端工作区检出同一提交，按旧策略运行闸门并从该工作区推送。没有可用环境时，迁移阻塞。复审流程看 engineering.config.json 的 `modules.gate.reviewFlow`（`pre-push` 默认，或 `pr`）。
+5. 复审（独立复审者：宿主子代理、外部执行器，或宿主没有子代理时用户另开的全新会话）：`pre-push` 在推送前做，`node scripts/engineering/gate/review.mjs pass --reviewer <名> --report <复审数据 JSON> --summary "<一句话>"`，中高风险另带 `--evidence-checked "<主对话核对的证据>"`；`pr` 对 PR 做代码复审和一致性审（只改文档的 PR 不审；复审可以与 CI 并行开始；CI 全部通过后才登记、合并），同一命令加 `--pr <编号> --kind code|consistency`（可延期的一致性审用 `defer --pr <编号> --kind consistency --reason "<理由>"`）；已审满轮次上限仍需再审的，向用户说明后带 `--user-decision "<用户的决定及出处>"` 登记，用户决定接受问题的登记 `accept`。
 6. 推送与合并：pre-push 钩子核对推送；不得直接 `gh pr merge`。`pr` 流程只经 `node scripts/engineering/gate/merge.mjs <PR>` 合并；`pre-push` 流程走项目约定的入口，并等 CI 全部通过（`ciRunner` 为 `none` 的项目没有 CI，无此条）。
 7. 收工与巡检：按 R10 收工；定期运行 `node scripts/engineering/gate/hygiene.mjs`。
 

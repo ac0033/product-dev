@@ -110,9 +110,30 @@ for (const [label, checks] of [
     assert.equal(result.ok, false);
     assert.equal(result.reason, 'blocked');
     assert.match(result.lines.join('\n'), /unit/);
-    assert.deepEqual(clock.sleeps, []);
+    assert.equal(clock.now(), label === '缺失' ? lib.CI_EMPTY_GRACE_MS : 0);
   });
 }
+
+test('M2：部分必需检查成功，宽限内补报即可通过', async () => {
+  const { result, clock } = await wait([ciView(A), ciView(A, [greenCheck, ctx('integration', 'SUCCESS')])],
+    { requiredChecks: ['unit', 'integration'] });
+  assert.equal(result.ok, true);
+  assert.deepEqual(clock.sleeps, [20000]);
+});
+
+test('M2：部分必需检查成功，宽限后仍缺才 blocked', async () => {
+  const { result, clock } = await wait([ciView(A)], { requiredChecks: ['unit', 'integration'], emptyGraceMs: 25000 });
+  assert.equal(result.reason, 'blocked');
+  assert.match(result.lines.join(' '), /integration/);
+  assert.deepEqual(clock.sleeps, [20000, 5000]);
+});
+
+test('M2：缺报同时已有必需检查跳过，直接停止', async () => {
+  const { result, clock } = await wait([ciView(A, [{ ...greenCheck, conclusion: 'SKIPPED' }])],
+    { requiredChecks: ['unit', 'integration'] });
+  assert.equal(result.reason, 'blocked');
+  assert.deepEqual(clock.sleeps, []);
+});
 
 test('B2：空检查列表在三分钟宽限内出现检查即可继续', async () => {
   const { result, clock } = await wait([...Array(8).fill(ciView(A, [])), ciView(A)]);

@@ -287,7 +287,7 @@ export function closureProblems(facts) {
   }
   if (!register) problems.push('最终提交上缺少风险登记 ' + registerPath);
   else problems.push(...register.problems);
-  const changed = new Set(fixDiff);
+  const changed = new Set(fixDiff.filter((file) => !facts.changedSinceFailure || facts.changedSinceFailure.has(file)));
   changed.delete(registerPath);
   const byKey = new Map();
   for (const e of register?.entries ?? []) {

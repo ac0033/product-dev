@@ -243,6 +243,9 @@ export function ciGh(view, handlers = {}) {
   const gh = (args) => {
     calls.push([...args]);
     if (args[0] === 'pr' && args[1] === 'view') {
+      if (args[args.indexOf('--json') + 1] === 'state' && calls.at(-2)?.[1] === 'merge') {
+        return { status: 0, stdout: '{"state":"MERGED"}', stderr: '' };
+      }
       return { status: 0, stdout: JSON.stringify(typeof view === 'function' ? view(args) : view), stderr: '' };
     }
     if (args[0] === 'api' && handlers.api) return handlers.api(args);
@@ -250,6 +253,11 @@ export function ciGh(view, handlers = {}) {
     throw new Error('意外的 gh 调用：' + args.join(' '));
   };
   return Object.assign(gh, { calls });
+}
+
+/** 常规合并夹具：请求成功，后续查询确认 MERGED。 */
+export function mergedPrGh(view) {
+  return ciGh(view, { merge: () => ({ status: 0, stdout: '', stderr: '' }) });
 }
 
 export function ciReviewOptions(root, head, kind = 'code', data = {}) {
@@ -355,6 +363,7 @@ function installCliFixture() {
     const published = reportFile ? fs.existsSync(reportFile) : undefined;
     fs.appendFileSync(settings.log, JSON.stringify({ args, locks, published }) + '\n');
     if (args[0] === 'pr' && args[1] === 'view') {
+      if (args.at(-1) === 'state') return { status: 0, stdout: process.env.EK_TEST_MERGE_CONFIRM ?? '{"state":"MERGED"}', stderr: '' };
       const view = published === false ? settings.views[0]
         : locks.includes('pr-7') && settings.lockedView ? settings.lockedView
         : settings.views[Math.min(viewIndex++, settings.views.length - 1)];

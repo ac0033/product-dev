@@ -118,6 +118,15 @@ for (const [name, overrides, why] of negatives) {
   });
 }
 
+test('升级核实 M6：未点名检查时至少要有一个成功的 CheckRun', async () => {
+  for (const conclusion of ['skipped', 'neutral']) {
+    const result = await decide({ ...runList(check('unit', conclusion)),
+      [statusPath]: JSON.stringify([{ statuses: [{ context: 'lint', state: 'success' }] }]) }, []);
+    assert.equal(result.skip, false, result.reason);
+    assert.match(result.reason, /没有成功/);
+  }
+});
+
 const failure = { status: 1, stdout: '', stderr: 'API 查询失败\n请重试' };
 for (const [stage, endpoint] of [['关联 PR', pulls], ['main 提交', merged], ['PR 头提交', reviewed], ['检查列表', runs]]) {
   test(`B10：${stage}查询失败时返回原因并照常全量`, async () => {

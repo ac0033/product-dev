@@ -41,6 +41,33 @@ test('B6：无 update 时成功合并且从未取得队列锁或更新分支', a
   assert.ok(cli.calls.every((c) => !c.locks.includes('merge-queue') && c.args[1] !== 'update-branch'));
 });
 
+test('H2：普通合并拒绝错误或缺失的实时目标，等待后复查改向', async () => {
+  const { root, head } = ciPrRepo();
+  await reviews(root, head);
+  for (const [flags, baseRefName] of [[[], 'release'], [[], undefined], [['--wait-ci'], 'release']]) {
+    const lockedView = ciView(head, [greenCheck], { baseRefName });
+    const cli = ciCli(root, 'merge', ['7', ...flags], [ciView(head)], { lockedView });
+    assert.equal(cli.status, 1, cli.message);
+    assert.match(cli.message, /目标分支.*main/);
+    assert.equal(merged(cli).length, 0);
+  }
+});
+
+test('M8：合并后重读远端，退出码区分已合并、已受理与无法确认', async () => {
+  const { root, head } = ciPrRepo();
+  await reviews(root, head);
+  for (const [response, code, message] of [
+    ['{"state":"OPEN"}', 2, /已受理、待合并/], ['{"state":"MERGED"}', 0, /已合并 PR/],
+    ['{"state":"CLOSED"}', 1, /CLOSED/], ['{}', 1, /状态/], ['invalid', 1, /状态/],
+  ]) {
+    const cli = ciCli(root, 'merge', ['7'], [ciView(head)], { env: { EK_TEST_MERGE_CONFIRM: response } });
+    assert.equal(cli.status, code, cli.message);
+    assert.match(cli.message, message);
+    if (code !== 0) assert.doesNotMatch(cli.message, /已合并 PR|远端分支已删除/);
+    assert.deepEqual(cli.calls.slice(-2).map(c => c.args[1]), ['merge', 'view']);
+  }
+});
+
 test('B2：合并只带 wait-ci 时锁外等绿、进 PR 锁复查后合并', async () => {
   const { root, head } = ciPrRepo();
   await reviews(root, head);

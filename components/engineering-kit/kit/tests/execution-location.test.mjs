@@ -11,7 +11,31 @@ import { POLICY_KEYS, loadConfig, readRecord } from '../gate/lib.mjs';
 import { mergePr } from '../gate/merge.mjs';
 import { recordReview } from '../gate/review.mjs';
 import { verify } from '../gate/verify.mjs';
-import { commitAll, featureRepo, git, reviewData, reviewDataFile, SRC_HEADER, TEST_CONFIG, tmpRepo, write } from './helpers.mjs';
+import { mergedPrGh, commitAll, featureRepo, git, reviewData, reviewDataFile, SRC_HEADER, TEST_CONFIG, tmpRepo, write } from './helpers.mjs';
+
+const step = (n) => fs.readFileSync(new URL('../rules/AGENTS.block.md', import.meta.url), 'utf8')
+  .split(/\r?\n/).find((line) => line.startsWith(n + '. '));
+
+test('升级核实 M1：安装到项目的说明给出首次切换 CI 的取证路径', () => {
+  assert.match(step(4), /基准提交/);
+  assert.match(step(4), /云端/);
+  assert.match(step(4), /推送/);
+});
+
+test('升级核实 L1：安装规则和登记用法给出中高风险参数', () => {
+  assert.match(step(5), /--evidence-checked/);
+  const usage = fs.readFileSync(new URL('../gate/review.mjs', import.meta.url), 'utf8');
+  assert.match(usage, /用法：[^\n]*pass\|fail[^\n]*--evidence-checked/);
+});
+
+test('升级核实 一致性 L1：CI 模式的操作提示区分强制重跑与测试范围', () => {
+  const root = featureRepo(CI);
+  changeDedup(root);
+  const res = runGate({ root });
+  assert.equal(res.ok, true, res.messages.join('\n'));
+  assert.match(res.messages.join('\n'), /--full --force/);
+  assert.match(res.messages.join('\n'), /--affected --force/);
+});
 
 /** ci 模式的合法配置片段。 */
 const CI = { reviewFlow: 'pr', fullTests: 'ci', ciRunner: 'github-hosted', requiredChecks: ['test'] };
@@ -211,16 +235,8 @@ test('合并入口：ci 模式本机没有测试记录，最终提交上缺少�
   const fork = git(root, ['merge-base', 'main', head]).trim();
   const sections = { 范围: '读了 dedup 函数、调用方和对应测试，确认改动范围与说明一致。', 作者的验证: '核对了作者给出的测试输出，边界条件（空数组、重复项）均有覆盖，没有重跑。' };
   const report = (kind) => reviewDataFile(reviewData({ kind, sections, reviewedCommit: head, reviewedBase: fork }));
-  const view = (checks) => ({ state: 'OPEN', headRefOid: head, statusCheckRollup: checks, files: [{ path: 'src/dedup.ts', additions: 1, deletions: 0 }, { path: 'test/dedup.test.ts', additions: 1, deletions: 0 }] });
-  const gh = (v) => {
-    const calls = [];
-    const f = (args) => {
-      calls.push(args);
-      return args[1] === 'view' ? { status: 0, stdout: JSON.stringify(v), stderr: '' } : { status: 0, stdout: '', stderr: '' };
-    };
-    f.calls = calls;
-    return f;
-  };
+  const view = (checks) => ({ state: 'OPEN', baseRefName: 'main', headRefOid: head, statusCheckRollup: checks, files: [{ path: 'src/dedup.ts', additions: 1, deletions: 0 }, { path: 'test/dedup.test.ts', additions: 1, deletions: 0 }] });
+  const gh = mergedPrGh;
   const full = { __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'SUCCESS' };
   const lint = { __typename: 'CheckRun', name: 'lint', status: 'COMPLETED', conclusion: 'SUCCESS' };
   for (const kind of ['code', 'consistency']) {

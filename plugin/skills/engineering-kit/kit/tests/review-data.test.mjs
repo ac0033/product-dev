@@ -181,8 +181,9 @@ test('S2 sections：缺必需节、节没有内容、节值不是字符串都拒
   assert.deepEqual(problemsOf(reviewData({ sections: { 范围: '读了。', 作者的验证: '核对了。' } })), [], '数据里不必有发现节');
 });
 
-test('S2 pr 流程：reviewedCommit、reviewedBase 必须是 40 位小写十六进制', () => {
-  const bads = [null, '', 'abc', 'g'.repeat(40), 'A'.repeat(40), 'a'.repeat(39), 'a'.repeat(41), 12];
+test('S2 pr 流程：reviewedCommit、reviewedBase 必须是 40 或 64 位小写十六进制', () => {
+  assert.deepEqual(problemsOf(prData({ reviewedCommit: 'a'.repeat(64), reviewedBase: 'b'.repeat(64) }), 'pr'), []);
+  const bads = [null, '', 'abc', 'g'.repeat(40), 'A'.repeat(40), 'a'.repeat(39), 'a'.repeat(41), 'a'.repeat(63), 'A'.repeat(64), 12];
   for (const v of bads) {
     assert.ok(has(problemsOf(prData({ reviewedCommit: v }), 'pr'), 'reviewedCommit'), `commit ${JSON.stringify(v)}`);
     assert.ok(has(problemsOf(prData({ reviewedBase: v }), 'pr'), 'reviewedBase'), `base ${JSON.stringify(v)}`);

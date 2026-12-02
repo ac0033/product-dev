@@ -45,6 +45,7 @@ export function decideMainSkip({ sha, repo, require: required = [], gh = default
     }
     const missing = required.filter((name) => !passed.has(name));
     if (missing.length) return result(false, `必需检查没有成功：${missing.join('、')}`);
+    if (!passed.size) return result(false, '最终提交的 CheckRun 没有成功项');
     const response = JSON.parse(api(`${commits}/${headSha}/status`, '--paginate', '--slurp'));
     const statusPages = Array.isArray(response) ? response : [response];
     if (!statusPages.length || statusPages.some((page) => !Array.isArray(page?.statuses))) {

@@ -18,7 +18,7 @@ import { loadConfig, readRecord, scopeFiles, treeHash, writeRecord } from '../ga
 import { mergePr } from '../gate/merge.mjs';
 import { recordReview } from '../gate/review.mjs';
 import { verify } from '../gate/verify.mjs';
-import { commitAll, failingData, featureRepo, finding, git, reportFile, reviewData, reviewDataFile, SRC_HEADER, TEST_CONFIG, tmpRepo, write, tmpDir } from './helpers.mjs';
+import { mergedPrGh, commitAll, failingData, featureRepo, finding, git, reportFile, reviewData, reviewDataFile, SRC_HEADER, TEST_CONFIG, tmpRepo, write, tmpDir } from './helpers.mjs';
 
 const KIT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -110,19 +110,13 @@ test('漏洞 1b：review.mjs 与 gate.mjs 同一口径（工作区改 reviewIgno
 
 /** 假的 gh：pr view 返回给定文件列表的打开 PR（CI 全过），其余命令成功。 */
 function fakeGh(files, head = 'a'.repeat(40)) {
-  const calls = [];
   const view = {
-    state: 'OPEN',
+    state: 'OPEN', baseRefName: 'main',
     headRefOid: head,
     statusCheckRollup: [{ __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'SUCCESS' }],
     files: files.map((p) => ({ path: p })),
   };
-  const gh = (args) => {
-    calls.push(args);
-    return { status: 0, stdout: args[1] === 'view' ? JSON.stringify(view) : '', stderr: '' };
-  };
-  gh.calls = calls;
-  return gh;
+  return mergedPrGh(view);
 }
 
 test('漏洞 1c：merge.mjs 判断“只改文档”用基准上的 reviewIgnore；含配置文件的 PR 不算只改文档', () => {

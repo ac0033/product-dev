@@ -11,7 +11,7 @@ import { POLICY_KEYS, isIgnoredDoc, withLock } from '../gate/lib.mjs';
 import { mergePr } from '../gate/merge.mjs';
 import * as REVIEW from '../gate/review.mjs';
 import { recordReview } from '../gate/review.mjs';
-import { commitAll, featureRepo, finding, git, read, reviewData, reviewDataFile, SRC_HEADER, tmpDir, write } from './helpers.mjs';
+import { mergedPrGh, commitAll, featureRepo, finding, git, read, reviewData, reviewDataFile, SRC_HEADER, tmpDir, write } from './helpers.mjs';
 
 const NL = String.fromCharCode(10);
 const BACKSLASH = String.fromCharCode(92);
@@ -25,14 +25,7 @@ const RED = [{ __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclu
 
 /** 假的 gh：pr view 返回给定最终提交的打开状态 PR（检查结果可换），其余命令成功；调用记在 calls 里。 */
 function fakeGh(head, rollup = GREEN) {
-  const calls = [];
-  const gh = (args) => {
-    calls.push(args);
-    if (args[1] === 'view') return { status: 0, stdout: JSON.stringify({ state: 'OPEN', headRefOid: head, statusCheckRollup: rollup }), stderr: '' };
-    return { status: 0, stdout: '', stderr: '' };
-  };
-  gh.calls = calls;
-  return gh;
+  return mergedPrGh({ state: 'OPEN', baseRefName: 'main', headRefOid: head, statusCheckRollup: rollup });
 }
 
 /** pr 流程的功能分支仓库（默认开启收口、上限 2 轮），返回 { root, main }。 */
@@ -138,6 +131,36 @@ async function fixAndRecord(root, n) {
   return { fix, head: headOf(root) };
 }
 
+test('升级核实 M3：先修后撤销，即使风险登记完整也不能收口', async () => {
+  const { root, c2 } = midRounds();
+  await fixAndRecord(root, 3);
+  git(root, ['restore', '--source', c2, '--', 'src/dedup.ts']);
+  commitAll(root, '撤销已登记的修复');
+  const before = logRows(root).length;
+  const result = await closeRound(root, headOf(root));
+  assertCloseRefused(root, result, before);
+  assert.match(msgOf(result), /修复差异/);
+});
+
+test('升级核实 M3：干净合入主干后把发现文件恢复到失败版本也不能收口', async () => {
+  const { root, c2 } = midRounds();
+  const branch = git(root, ['branch', '--show-current']).trim();
+  git(root, ['switch', 'main']);
+  const file = 'src/dedup.ts';
+  write(root, file, '// 主干独立修改\n' + read(root, file));
+  commitAll(root, '更新主干');
+  git(root, ['switch', branch]);
+  git(root, ['merge', '--no-ff', '--no-edit', 'main']);
+  const { head } = await fixAndRecord(root, 3);
+  git(root, ['restore', '--source', c2, '--', file]);
+  commitAll(root, '恢复失败版本');
+  assert.notEqual(headOf(root), head);
+  const before = logRows(root).length;
+  const result = await closeRound(root, headOf(root));
+  assertCloseRefused(root, result, before);
+  assert.match(msgOf(result), /修复差异/);
+});
+
 // ---------- A11 默认关闭 ----------
 
 test('A11 roundClosure 默认 off：满 2 轮后新提交登记要 --user-decision（与旧行为一致），close 不可用', async () => {
@@ -218,7 +241,10 @@ test('A6 两轮收齐都只有中级：新提交上 pass 被拒（指向 close�
   const m = mergePr({ root, pr: '7', gh });
   assert.equal(m.ok, true, m.problems.join(' / '));
   assert.match(m.notes.join('|'), /收口/);
-  assert.deepEqual(gh.calls.at(-1), ['pr', 'merge', '7', '--squash', '--match-head-commit', head, '--delete-branch']);
+  assert.deepEqual(gh.calls.slice(-2), [
+    ['pr', 'merge', '7', '--squash', '--match-head-commit', head, '--delete-branch'],
+    ['pr', 'view', '7', '--json', 'state'],
+  ]);
 });
 
 test('W4 close-only 阶段在 c3 上的登记被拒，但 c3（新增 src/f3.ts）留在分支上，之后再修定位文件：close 拒绝并点名 src/f3.ts（0.10.1 代码 H1；原 A6 放行）', async () => {
@@ -627,7 +653,10 @@ test('W5 W1 被拒后由用户决定对最终提交登记两份 pass（带 userD
   const gh = fakeGh(head);
   const m = mergePr({ root, pr: '7', gh });
   assert.equal(m.ok, true, m.problems.join(' / '));
-  assert.deepEqual(gh.calls.at(-1), ['pr', 'merge', '7', '--squash', '--match-head-commit', head, '--delete-branch']);
+  assert.deepEqual(gh.calls.slice(-2), [
+    ['pr', 'merge', '7', '--squash', '--match-head-commit', head, '--delete-branch'],
+    ['pr', 'view', '7', '--json', 'state'],
+  ]);
 });
 
 // ---------- 0.10.1：风险登记只存编号、指纹和摘要（代码 H2） ----------

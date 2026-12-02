@@ -15,7 +15,7 @@ import { runSmoke } from '../gate/smoke.mjs';
 import { verify } from '../gate/verify.mjs';
 import { classify } from '../hooks/pre-bash.mjs';
 import { BUNDLE_ROOT, extractTag, syncKit } from '../sync.mjs';
-import { commitAll, failingData, featureRepo, git, read, reportFile, reviewData, reviewDataFile, SRC_HEADER, tmpRepo, trackTmp, write } from './helpers.mjs';
+import { mergedPrGh, commitAll, failingData, featureRepo, git, read, reportFile, reviewData, reviewDataFile, SRC_HEADER, tmpRepo, trackTmp, write } from './helpers.mjs';
 
 /** 合格的复审数据（ek-review/1）的两节文字：合计超过测试配置的最少字数（60 字）。 */
 const SECTIONS = { 范围: '读了 dedup 函数、调用方和对应测试，确认改动范围与说明一致。', 作者的验证: '核对了作者给出的测试输出，边界条件（空数组、重复项）均有覆盖，没有重跑。' };
@@ -66,20 +66,11 @@ const SOFT = [
 
 /** gh pr view 的输出。 */
 function prView({ state = 'OPEN', head = HEAD, checks = GREEN, files = ['src/dedup.ts', 'test/dedup.test.ts'] } = {}) {
-  return { state, headRefOid: head, statusCheckRollup: checks, files: files.map((p) => ({ path: p, additions: 1, deletions: 0 })) };
+  return { state, baseRefName: 'main', headRefOid: head, statusCheckRollup: checks, files: files.map((p) => ({ path: p, additions: 1, deletions: 0 })) };
 }
 
 /** 假的 gh：pr view 返回给定 PR，其余命令成功；所有调用记在 calls 里。 */
-function fakeGh(view) {
-  const calls = [];
-  const gh = (args) => {
-    calls.push(args);
-    if (args[1] === 'view') return { status: 0, stdout: JSON.stringify(view), stderr: '' };
-    return { status: 0, stdout: '', stderr: '' };
-  };
-  gh.calls = calls;
-  return gh;
-}
+const fakeGh = mergedPrGh;
 
 /** 合并命令是否被调用过。 */
 const merged = (gh) => gh.calls.some((a) => a[1] === 'merge');
@@ -306,7 +297,10 @@ test('验收 5：两项审查都 pass、提交一致、CI 全过时合并，并�
   git(root, ['worktree', 'add', '-q', '-b', 'merge-from-here', wt]);
   const res = mergePr({ root: wt, pr: '7', gh });
   assert.equal(res.ok, true, JSON.stringify(res.problems));
-  assert.deepEqual(gh.calls.at(-1), ['pr', 'merge', '7', '--squash', '--match-head-commit', HEAD, '--delete-branch']);
+  assert.deepEqual(gh.calls.slice(-2), [
+    ['pr', 'merge', '7', '--squash', '--match-head-commit', HEAD, '--delete-branch'],
+    ['pr', 'view', '7', '--json', 'state'],
+  ]);
 });
 
 test('验收 5（延期）：一致性审为写明理由的 defer 时也可合并；--method 改合并方式', () => {
@@ -318,7 +312,10 @@ test('验收 5（延期）：一致性审为写明理由的 defer 时也可合�
   assert.equal(d.record.reason, '低风险小改动，并入本周巡检');
   assert.equal(d.record.headSha, HEAD);
   assert.equal(mergePr({ root, pr: '7', method: 'rebase', gh }).ok, true);
-  assert.deepEqual(gh.calls.at(-1), ['pr', 'merge', '7', '--rebase', '--match-head-commit', HEAD, '--delete-branch']);
+  assert.deepEqual(gh.calls.slice(-2), [
+    ['pr', 'merge', '7', '--rebase', '--match-head-commit', HEAD, '--delete-branch'],
+    ['pr', 'view', '7', '--json', 'state'],
+  ]);
   assert.throws(() => mergePr({ root, pr: '7', method: 'fast-forward', gh }), /合并方式/);
 });
 
@@ -431,6 +428,21 @@ test('验收 10：pr 流程项目同步后有 merge.mjs、冒烟通过；回滚�
   assert.equal(JSON.parse(read(root, 'engineering.config.json')).modules.gate.reviewFlow, 'pr');
 });
 
+test('H2：只改文档时也按配置解析带斜线的基准分支', () => {
+  const root = newPrRepo({ base: 'refs/heads/release/v2' }, { commit: false });
+  git(root, ['branch', 'release/v2', 'main']);
+  write(root, 'README.md', '发布说明\n');
+  commitAll(root, 'docs');
+  const view = prView({ head: git(root, ['rev-parse', 'HEAD']).trim() });
+  const wrong = fakeGh(view);
+  const rejected = mergePr({ root, pr: '7', gh: wrong });
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.problems.join(' '), /目标分支.*main.*release\/v2/);
+  assert.equal(merged(wrong), false);
+  const accepted = mergePr({ root, pr: '7', gh: fakeGh({ ...view, baseRefName: 'release/v2' }) });
+  assert.equal(accepted.ok, true, accepted.problems.join(' '));
+});
+
 test('只改文档的 PR：没有任何审查记录、CI 全过时合并；CI 未过时拒绝', () => {
   // 0.6.0 起“只改文档”按本地差异判定：PR 的最终提交要在临时仓库里真的存在
   const root = prRepoEmpty();
@@ -441,7 +453,10 @@ test('只改文档的 PR：没有任何审查记录、CI 全过时合并；CI �
   const gh = fakeGh(prView({ files: docs, head }));
   const res = mergePr({ root, pr: '7', gh });
   assert.equal(res.ok, true, JSON.stringify(res.problems));
-  assert.deepEqual(gh.calls.at(-1), ['pr', 'merge', '7', '--squash', '--match-head-commit', head, '--delete-branch']);
+  assert.deepEqual(gh.calls.slice(-2), [
+    ['pr', 'merge', '7', '--squash', '--match-head-commit', head, '--delete-branch'],
+    ['pr', 'view', '7', '--json', 'state'],
+  ]);
 
   const red = fakeGh(prView({ files: docs, head, checks: [...GREEN, { __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'FAILURE' }] }));
   const r2 = mergePr({ root, pr: '7', gh: red });
