@@ -110,7 +110,7 @@
       "col": 5,
       "type": "external",
       "label": "经 merge.mjs 合并",
-      "sublabel": "核对 CI 全绿并绑定提交；不直推主干"
+      "sublabel": "套件项目经此入口；未装套件沿用项目自有入口"
     }
   ],
   "edges": [

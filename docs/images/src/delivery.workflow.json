@@ -49,7 +49,7 @@
       "col": 2,
       "type": "backend",
       "label": "自查与测试/CI",
-      "sublabel": "可推草稿分支；全量以 CI 为准"
+      "sublabel": "fullTests 为 ci 时以 CI 为准"
     },
     {
       "id": "review",
@@ -57,7 +57,7 @@
       "col": 3,
       "type": "security",
       "label": "独立复审",
-      "sublabel": "lite：1 次轻量；strict：ek-review/1 登记"
+      "sublabel": "lite 轻量；strict 登记，pre-push 先于推送"
     },
     {
       "id": "merge",

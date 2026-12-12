@@ -99,7 +99,7 @@
     {
       "from": "prd",
       "to": "ui",
-      "label": "有界面"
+      "label": "需要原型"
     },
     {
       "from": "ui",
@@ -111,7 +111,7 @@
     {
       "from": "prd",
       "to": "design",
-      "label": "无界面：跳过原型",
+      "label": "无界面或获准跳过",
       "variant": "dashed"
     },
     {
