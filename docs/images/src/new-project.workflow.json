@@ -99,10 +99,7 @@
     {
       "from": "prd",
       "to": "ui",
-      "label": "有界面",
-      "route": "drop",
-      "fromSide": "bottom",
-      "toSide": "top"
+      "label": "有界面"
     },
     {
       "from": "ui",
@@ -110,6 +107,12 @@
       "label": "缺需求",
       "variant": "dashed",
       "role": "return"
+    },
+    {
+      "from": "prd",
+      "to": "design",
+      "label": "无界面：跳过原型",
+      "variant": "dashed"
     },
     {
       "from": "ui",

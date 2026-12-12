@@ -14,7 +14,7 @@ import { baseProtected, normalizeConfig, toFlat, toProfile } from '../gate/confi
 import { checkComments } from '../gate/check-comments.mjs';
 import { verify, verifyPush } from '../gate/verify.mjs';
 import { mergePr, mergeWithUpdate, parseMergeArgs } from '../gate/merge.mjs';
-import { ciView, commitAll, featureRepo, git as repoGit, greenCheck, heldLocks, mergedPrGh, tmpDir, write } from './helpers.mjs';
+import { ciGh, ciView, commitAll, featureRepo, git as repoGit, greenCheck, heldLocks, mergedPrGh, tmpDir, write } from './helpers.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOOK_PRE_BASH = path.join(HERE, '..', 'hooks', 'pre-bash.mjs');
@@ -378,6 +378,35 @@ test('lite 排队合并：复审结论能绑定当前 PR 头（被审提交就�
     assert.match(comment[comment.indexOf('--body') + 1], new RegExp(`独立复审：codex：通过（被审提交 ${head}）`));
     assert.ok(gh.calls.indexOf(comment) < gh.calls.indexOf(merge), '复审留痕先于合并请求');
   }
+});
+
+test('lite 排队合并：PR 落后主干时，复审通过后干净更新分支，复审结论沿用到更新后的新提交再合并', () => {
+  const { root, head, remote } = liteQueuedPr({ behind: true });
+  let current = head;
+  const ok = () => ({ status: 0, stdout: '', stderr: '' });
+  const gh = ciGh(() => ciView(current), {
+    // GitHub 的 update-branch：把主干干净合进 PR 分支，PR 引用前进到新的合并提交
+    api: () => {
+      repoGit(root, ['merge', '-q', '--no-ff', '--no-edit', 'main']);
+      repoGit(root, ['push', '-q', 'origin', 'feat:refs/pull/7/head']);
+      current = repoGit(root, ['rev-parse', 'HEAD']).trim();
+      return ok();
+    },
+    merge: ok,
+    comment: ok,
+  });
+  const res = mergeWithUpdate({ root, pr: '7', gh, review: 'codex：通过', reviewCommit: head });
+  assert.equal(res.ok, true, res.problems.join('\n'));
+  assert.notEqual(current, head, '分支已更新到新的合并提交');
+  assert.equal(repoGit(remote, ['rev-parse', 'refs/pull/7/head']).trim(), current);
+  const update = gh.calls.find((a) => a[0] === 'api');
+  assert.ok(update.includes('expected_head_sha=' + head), '更新请求只针对读过的旧头');
+  const merge = mergeCall(gh);
+  assert.ok(merge.includes(current) && !merge.includes(head), '合并请求绑定更新后的新提交');
+  const comment = gh.calls.find((a) => a[0] === 'pr' && a[1] === 'comment');
+  assert.match(comment[comment.indexOf('--body') + 1], new RegExp(`独立复审：codex：通过（被审提交 ${head}）`), '留痕仍记录原被审提交');
+  assert.ok(gh.calls.indexOf(update) < gh.calls.indexOf(comment) && gh.calls.indexOf(comment) < gh.calls.indexOf(merge), '先更新，再留痕，再合并');
+  assert.deepEqual(heldLocks(root), []);
 });
 
 test('hooks：拒绝直接合并时的提示给出成对的 --review 与 --review-commit', () => {
