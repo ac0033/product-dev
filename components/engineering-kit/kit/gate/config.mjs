@@ -370,8 +370,8 @@ export function toProfile(flat, { keepZeroMinChars = false } = {}) {
     },
     layout: { sourceGlobs, testGlobs, stages, topLevelAllowed },
     hygiene: { ...f.hygiene },
-    // lite 的默认值（off）不写回，免得切到 strict 后注释检查仍关着
-    rules: { reviewIgnore: f.reviewIgnore, ...(f.mode === 'lite' && f.commentMode === 'off' ? {} : { commentMode: f.commentMode }) },
+    // lite 缺省得到的 off 不写回（免得切到 strict 后注释检查仍关着）；显式写过的照写
+    rules: { reviewIgnore: f.reviewIgnore, ...(f.mode === 'lite' && !Object.hasOwn(flat ?? {}, 'commentMode') ? {} : { commentMode: f.commentMode }) },
   };
 }
 
@@ -384,6 +384,8 @@ export function toFlat(profile) {
   const out = {};
   for (const k of FLAT_KEYS) out[k] = eff[k];
   if (eff.protectBase === null) delete out.protectBase;
+  // lite 缺省得到的 off 不写成显式值（同 toProfile）
+  if (eff.mode === 'lite' && !Object.hasOwn(profile?.rules ?? {}, 'commentMode')) delete out.commentMode;
   if (!Object.hasOwn(profile?.modules?.gate ?? {}, 'mode') && eff.mode === DEFAULTS.mode) delete out.mode;
   // 回滚时保留显式配置，未启用收口的旧项目维持原有扁平字段。
   for (const key of ['roundClosure', 'riskRegister']) {

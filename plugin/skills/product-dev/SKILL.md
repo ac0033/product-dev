@@ -64,6 +64,7 @@ description: 产品开发的唯一入口。用户提出产品或开发相关的�
 | 装工程底座与配闸门 | 技术栈确定后一次性安装套件、生成 CI 并配好测试命令 | 先定栈再装，避免先装空壳二次返工；默认安装 `mode: "lite"`，需强合规时选 `strict`；安装前按 R2/R6 确认目录与授权 | `node "<插件根>/skills/engineering-kit/kit/tools/environment.mjs" detect --target "<项目>"`；`node "<插件根>/skills/engineering-kit/kit/sync.mjs" --target "<项目>" --init --env recommended`；试跑 `node scripts/engineering/gate/gate.mjs`（见 [engineering-kit](../engineering-kit/SKILL.md) 第 1 节与 [process.md](references/process.md)“配置闸门”） | 同步成功、`scripts/engineering/kit.lock.json` 存在、闸门试跑通过并完成首次提交 |
 
 - 用户明说“只做设计”时做到“架构与开发方案”即止，不装工程底座。
+- **已有项目的高危变更**也走本节的需求与方案确认，但不装底座、不重做初始化：方案确认后按第 0 步沿用项目已有的检查、复审与合并入口，直接进入第 4 节交付（是否装套件由用户决定，R2）。“装工程底座与配闸门”一步只适用于新项目。
 
 ## 3. L2 常规功能：只读探索 → 方案确认 → 开分支
 
@@ -71,7 +72,7 @@ description: 产品开发的唯一入口。用户提出产品或开发相关的�
 |---|---|---|---|---|
 | 探索与澄清 | 读懂相关代码并一次性厘清边界、错误处理与兼容性 | 探索与澄清保持**只读、不开分支**；默认主对话直接读，大型陌生代码库按需派 1 个 `product-dev:code-explorer`（[定义](../../agents/code-explorer.md)）；问题集中一次问完、推荐项放第一（R3） | 宿主读文件/代码搜索（按需派 `product-dev:code-explorer`）+ 提问工具（见套件 [process.md](../engineering-kit/references/process.md) 第 2 节） | 关键文件已读，澄清问题均有明确答案 |
 | 精简契约与方案确认 | 写清验收标准、实施思路与 1 推荐 + 1 备选方案，取得用户确认一次 | 不强制派 3 个 `code-architect` 对比，主对话直接给 1 推荐 + 1 备选；仅重大不可逆架构变更按需派 `product-dev:code-architect`（[定义](../../agents/code-architect.md)）；若改变已有 PRD 行为先交设计总控修订 | 简明契约/计划（需要模板时参考 `docs/_templates/feature-contract.md` 或 `docs/_templates/plan.md`） | 用户确认的验收标准与方案（或 R2 授权记录） |
-| 开工建分支 | 从最新主干开功能分支，确认工作区干净 | 方案确定准备改代码时再开分支，不提前留空分支（R7） | `git fetch` 后从最新主干显式开出：`git switch -c <分支> origin/<主干>`（无远程时用本地主干，先确认它是最新的）；`git status`（见套件 [process.md](../engineering-kit/references/process.md) 第 1 节） | 新分支从最新主干开出，工作区干净 |
+| 开工建分支 | 从最新主干开功能分支，确认工作区干净 | 方案确定准备改代码时再开分支，不提前留空分支（R7） | 按项目配置的 `base` 确定主干及其所在远端（多数是 `origin`），先 `git fetch <远端> <主干>`，再从刚更新的引用显式开出：`git switch -c <分支> <远端>/<主干>`（无远程时用本地主干，先确认它是最新的）；`git status`（见套件 [process.md](../engineering-kit/references/process.md) 第 1 节） | 新分支从最新主干开出，工作区干净 |
 
 ## 4. 共用交付段（L2 / L3）
 
@@ -80,8 +81,8 @@ description: 产品开发的唯一入口。用户提出产品或开发相关的�
 | 任务拆解（较复杂时） | 拆成可独立验证的纵向切片 | 2–3 个文件的小功能可直接在方案里列步骤跳过单写计划；复杂功能按 [planning.md](references/planning.md) 拆片 | [planning.md](references/planning.md)（需要模板时用 `docs/_templates/plan.md`） | 清晰的切片顺序与验收条件 |
 | 逐片 TDD 开发 | 先写失败测试、再最小实现、测试转绿后提交 | Red-Green-Refactor；只动任务范围内文件；**独立测试设计子代理仅高危契约可选**（见 [build.md](references/build.md) 第 4 节） | 按 [build.md](references/build.md) 逐片开发；开发中只跑本片相关快测（见 [process.md](references/process.md)“测试的四个阶段”） | 每片有对应测试并通过，提交记录清晰 |
 | 自查与测试/CI | 清零作者侧问题，确认测试与检查全部通过 | 开发期草稿分支可自由推送（`strict` 的 `pre-push` 流程例外：推送前须先完成下一步的独立复审并登记，顺序见套件 strict-process.md 第 4 节）；不靠跳过测试或改阈值变绿（R4）；**取消默认手工变异检查** | 按 [self-review.md](references/self-review.md) 快速自查；运行 `node scripts/engineering/gate/gate.mjs`（`fullTests: "ci"` 时以 PR 的 CI 全量结果为准）；`git push`、`gh pr create` | 自查清零；闸门或 CI 检查全部通过 |
-| 独立复审 | 由独立上下文审 diff，合并前清零高、中级问题 | `lite` 默认做 **1 次轻量独立复审**（契约合规 + 代码质量，L3 加安全清单），直接审 diff 输出简洁清单，**免 JSON 登记与本地锁**；未改文档免一致性审。`strict` 模式按 [strict-review.md](references/strict-review.md) 走 `ek-review/1` 登记 | 派发 `product-dev:code-reviewer`（[定义](../../agents/code-reviewer.md)）或 `general-purpose`，按 [review.md](references/review.md) 第 2 节轻量任务书执行；`strict` 模式用 `node scripts/engineering/gate/review.mjs` | 复审结论通过（无未修的高、中级问题）；低级项记入后续清单 |
-| 合并与收工 | 经约定入口合并，删分支与临时文件，按需沉淀经验 | 禁止直推主干，不绕过失败检查（R7、R8、R10）；有价值的排错经验可精简记入 `docs/solutions/`（模板 `docs/_templates/solution.md`） | `node scripts/engineering/gate/merge.mjs <PR>`（`lite` 核对 CI 全绿即合并，碰到敏感文件或超过规模阈值时加 `--review "<复审者>：通过[，说明]" --review-commit <被审提交>`；`strict` 的 `pr` 流程另核对复审登记；`strict` 的 `pre-push` 流程按项目约定入口）；不直接 `gh pr merge`；收工见套件 [process.md](../engineering-kit/references/process.md) 第 7 节 | 合并完成、分支已删、四段汇报已发 |
+| 独立复审 | 由独立上下文审 diff，合并前清零高、中级问题 | `lite` 默认做 **1 次轻量独立复审**（契约合规 + 代码质量，L3 加安全清单），直接审 diff 输出简洁清单，**免 JSON 登记与本地锁**；未改文档免一致性审。`strict` 模式按 [strict-review.md](references/strict-review.md) 走 `ek-review/1` 登记 | 派发 `product-dev:code-reviewer`（[定义](../../agents/code-reviewer.md)）或 `general-purpose`，按生效模式分流：`lite` 按 [review.md](references/review.md) 第 2 节轻量任务书；`strict`（含未写 `mode` 的老项目）按 [strict-review.md](references/strict-review.md) 第 2 节任务书派发，交回 `ek-review/1` 数据后用 `node scripts/engineering/gate/review.mjs` 登记 | 复审结论通过（无未修的高、中级问题）；低级项记入后续清单 |
+| 合并与收工 | 经约定入口合并，删分支与临时文件，按需沉淀经验 | 禁止直推主干，不绕过失败检查（R7、R8、R10）；有价值的排错经验可精简记入 `docs/solutions/`（模板 `docs/_templates/solution.md`） | `node scripts/engineering/gate/merge.mjs <PR>`（`lite` 核对 CI 全绿即合并，碰到敏感文件或超过规模阈值时加 `--review "<复审者>：通过" --review-commit <被审提交完整提交号>`；`strict` 的 `pr` 流程另核对复审登记；`strict` 的 `pre-push` 流程按项目约定入口）；不直接 `gh pr merge`；收工见套件 [process.md](../engineering-kit/references/process.md) 第 7 节 | 合并完成、分支已删、四段汇报已发 |
 | 验收与发布（获授权时） | 预发验证、用户验收与灰度上线各留证据 | 未要求发布时做到合并收工即止；生产发布与回滚必须单独授权（R2、R5） | 见套件 [process.md](../engineering-kit/references/process.md) 第 5 节（模板 `docs/_templates/acceptance-pack.md`） | 验收与发布记录 |
 
 - 开发中遇到意外失败，先按 [debugging.md](references/debugging.md) 定位根因，不盲目猜改。
@@ -103,7 +104,7 @@ description: 产品开发的唯一入口。用户提出产品或开发相关的�
 | **小新增 / 小改动 / 简单 bug** | 开分支 → 读相关代码 → 写测试并修改（TDD）→ 跑相关测试 → 简短自查 → PR 与 CI → 经合并入口合并 | 不写契约、不拆计划、不做方案对比、**默认免独立子代理复审**；超出单模块或触及核心接口/安全时立即提示升级 L2/L3；合并入口发现碰到敏感文件或超过规模阈值时，先复审再带 `--review` 与 `--review-commit` 合并，不改档位绕过 |
 | **只改文档** | 开分支 → 直接修改 → 检查链接/格式 → PR 与 CI → 经合并入口合并 | 不做独立复审（R7）；涉及规则/技能正文/提示词/可执行原型按代码改动定档 |
 
-*注：项目显式启用 `mode: "strict"` 时，小新增与小改动按 [strict-process.md](../engineering-kit/references/strict-process.md) 第 4 节执行独立复审与登记。*
+*注：项目生效模式为 `strict`（显式启用，或未写 `mode` 的老项目）时，小新增与小改动按 [strict-process.md](../engineering-kit/references/strict-process.md) 第 4 节执行独立复审与登记。*
 
 ## 7. 装或升级工程套件
 

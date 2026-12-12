@@ -13,9 +13,9 @@
 // --wait-ci 在 PR 锁外等 CI；--update 核对抓取的仓库和目标分支、绑定预期头更新，按每轮抓取的主干策略等 CI，
 // 队列只显示已识别的 GitHub 仓库名，地址无法解析时记录未核验的原因。队列最多三轮；最终在 PR 锁内复核队列已确认的目标分支与提交。
 // lite 模式（modules.gate.mode 为 lite）同样只经这里合并：CI、打开状态、目标分支与最终提交的核对不变，免双审记录与收口；
-// 改动碰到敏感文件（LITE_REVIEW_GLOBS）或非文档改动超过 LITE_MAX_FILES 个文件、LITE_MAX_LINES 行时，须带 --review "<复审者>：通过[，说明]"，
-// 结论写进合并提交说明；算不出改动范围时按需要复审处理。
-// 用法：node scripts/engineering/gate/merge.mjs <PR> [--method squash|merge|rebase] [--wait-ci[=分钟]] [--update] [--review "<复审者>：通过[，说明]" --review-commit <被审提交>]
+// 改动碰到敏感文件（LITE_REVIEW_GLOBS）或非文档改动超过 LITE_MAX_FILES 个文件、LITE_MAX_LINES 行时，须带 --review "<复审者>：通过"，
+// 合并前把结论写成 PR 评论留痕（不覆盖合并提交正文）；算不出改动范围时按需要复审处理。
+// 用法：node scripts/engineering/gate/merge.mjs <PR> [--method squash|merge|rebase] [--wait-ci[=分钟]] [--update] [--review "<复审者>：通过" --review-commit <被审提交完整提交号>]
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { checkPrClosure, readLog } from './review.mjs';
@@ -84,16 +84,29 @@ export function liteReviewNeed(root, config, head) {
 }
 
 /**
- * 复审结论的格式：“<复审者>：通过[，说明]”。结论须以显式的“通过”（或 pass）开头，之后只能是标点隔开的说明；
- * 待定、未完成、不通过、停止合并等一律拒绝，说明里带疑问或待定字样也拒绝。不合格时抛错（命令行与函数调用同一口径）。
+ * 复审结论的格式：“<复审者>：通过”（或 pass）。状态只认这一个词，不从自由文本里推断：
+ * 待定、未完成、不通过，或在“通过”后面再加说明的一律拒绝（说明写在复审报告里，不写进状态）。不合格时抛错。
  */
 export function checkReview(text) {
   const m = /^([^：:]+)[：:]\s*(\S[\s\S]*)$/.exec(String(text ?? '').trim());
-  if (!m || !m[1].trim()) throw new Error('--review 须写成 "<复审者>：通过[，说明]"，例如 --review "codex：通过，无高中级问题"');
+  if (!m || !m[1].trim()) throw new Error('--review 须写成 "<复审者>：通过"，例如 --review "codex：通过"');
   const verdict = m[2].trim();
-  const passed = /^(通过|pass(ed)?)(?=$|[，,。；;：:\s])/i.test(verdict) && !/[？?]|待定|待复核|未完成|不通过|未通过|暂停|停止|\bfail/i.test(verdict);
-  if (!passed) throw new Error(`--review 的结论须以“通过”开头且不带待定字样（当前“${verdict}”）：复审未通过或未完成的，修完高、中级问题并重新复审后再合并`);
+  if (!/^(通过|pass)$/i.test(verdict)) throw new Error(`--review 的状态只能是“通过”（当前“${verdict}”）：复审未通过或未完成的，修完高、中级问题并重新复审后再合并；说明写在复审报告里`);
   return String(text).trim();
+}
+
+/** 被审提交须是完整提交号（40 或 64 位十六进制）：分支名、HEAD、短号会随时间指向别的提交，不认。 */
+const FULL_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/**
+ * 复审参数的共同校验（命令行解析、mergePr、排队入口在取锁和更新远端之前都调用）：两项要么都给要么都不给，
+ * 结论格式合格，被审提交是完整提交号。返回规范化后的 { review, reviewCommit }。
+ */
+export function checkReviewArgs({ review, reviewCommit }) {
+  if ((review === undefined) !== (reviewCommit === undefined)) throw new Error('--review 与 --review-commit 须一起给：结论要绑定被审提交');
+  if (review === undefined) return {};
+  if (!FULL_SHA.test(String(reviewCommit).trim().toLowerCase())) throw new Error(`--review-commit 须是被审提交的完整提交号（当前“${reviewCommit}”）：分支名、HEAD、短号会变，不认`);
+  return { review: checkReview(review), reviewCommit: String(reviewCommit).trim().toLowerCase() };
 }
 
 /**
@@ -101,17 +114,19 @@ export function checkReview(text) {
  * 返回 { sha, note } 或 { problem }；没给被审提交、本地解析不了或之间有代码改动时给出问题，不放行。
  */
 function bindReview(root, config, reviewCommit, head) {
-  if (!reviewCommit) return { problem: '复审结论须带 --review-commit <被审提交>：结论要绑定复审时看到的提交，之后再有代码改动须重新复审' };
+  if (!reviewCommit) return { problem: '复审结论须带 --review-commit <被审提交完整提交号>：结论要绑定复审时看到的提交，之后再有代码改动须重新复审' };
+  if (!FULL_SHA.test(reviewCommit)) return { problem: `--review-commit 须是完整提交号（当前“${reviewCommit}”）` };
   const r = git(root, ['rev-parse', '--verify', '--quiet', `${reviewCommit}^{commit}`]);
-  if (!r.ok) return { problem: `本地解析不了被审提交 ${reviewCommit}（可先 git fetch）` };
+  if (!r.ok || r.out.trim() !== reviewCommit) return { problem: `本地找不到被审提交 ${reviewCommit}（可先 git fetch）` };
   const sha = r.out.trim();
   if (sha === head) return { sha, note: null };
   const chain = reuseChain(root, sha, head, config, { allowDocs: true });
   if (!chain.ok) return { problem: `复审结论针对提交 ${sha.slice(0, 12)}，PR 最终提交是 ${String(head).slice(0, 12)}，之间有代码改动，需对新提交重新复审（${chain.why}）` };
   // reuseChain 按项目的 reviewIgnore 认文档；lite 的结构性敏感路径即使被配置成文档也要复审，沿用时同一口径
-  const later = git(root, ['log', '--first-parent', '--no-merges', '--format=', '--name-only', '-z', `${sha}..${head}`]);
+  // --no-renames：改名按删除加新增列出两端路径，移出敏感目录的原路径也能看到
+  const later = git(root, ['log', '--first-parent', '--no-merges', '--no-renames', '--format=', '--name-only', '-z', `${sha}..${head}`]);
   if (!later.ok) return { problem: `读不出 ${sha.slice(0, 12)}..${String(head).slice(0, 12)} 的改动文件，按须重新复审处理` };
-  const touched = later.out.split('\0').map((f) => f.trim()).filter((f) => f && matchesAny(f, STRUCTURAL_GLOBS));
+  const touched = [...new Set(later.out.split('\0').map((f) => f.trim()).filter((f) => f && matchesAny(f, STRUCTURAL_GLOBS)))];
   if (touched.length) return { problem: `复审之后又改了敏感文件（${touched.join('、')}），需对新提交重新复审` };
   return { sha, note: reuseNote('复审', sha, head, chain.steps) };
 }
@@ -166,7 +181,11 @@ function readPrRecord(root, pr, kind) {
  * 请求成功后无法确认状态，或已合并但身份不符时返回 problems；错误退出但已确认本次合并时返回 ok 并在 notes 提示手动清理。
  */
 export function mergePr({ root, pr, method = 'squash', gh = defaultGh, expectHead, baseTip, expectBaseRef, review, reviewCommit }) {
-  if (review !== undefined) review = checkReview(review);
+  try {
+    ({ review, reviewCommit } = checkReviewArgs({ review, reviewCommit }));
+  } catch (error) {
+    return { ok: false, problems: [error.message + '；之后再有代码改动的须重新复审'], notes: [] };
+  }
   // 排队后 PR 已包含刚抓取的主干，分叉点就是 baseTip；本地工作树的分叉点可能仍停在更新前。
   const config = (baseTip && configAtRev(root, baseTip)) || loadConfig(root);
   assertPolicy(config); // mode、reviewFlow、reviewIgnore 取基准提交上的配置，取不到时不按工作区的值放行
@@ -186,7 +205,7 @@ function assertMergeEntry(config) {
 /** 锁内读取并核对同一 PR 的最新登记，合并仍绑定核对过的提交。 */
 function mergeLocked(root, no, gh, config, method, expectHead, expectBaseRef, review, reviewCommit) {
   const lite = config.mode === 'lite';
-  let reviewLine = null; // lite 下绑定了被审提交的复审结论，写进合并提交说明
+  let reviewLine = null; // lite 下绑定了被审提交的复审结论，合并前写成 PR 评论留痕
   const st = readPr(root, no, gh, config.requiredChecks);
   const target = expectBaseRef ?? fetchTarget(root, config).branch;
   if (st.baseRef !== target) {
@@ -206,13 +225,12 @@ function mergeLocked(root, no, gh, config, method, expectHead, expectBaseRef, re
   if (scope.why) notes.push(scope.why);
   if (lite) {
     const { reasons } = liteReviewNeed(root, config, st.head);
-    if (reasons.length && !review) problems.push(`轻量模式下本次改动须先独立复审，再带 --review "<复审者>：通过[，说明]" --review-commit <被审提交> 合并：${reasons.join('；')}`);
+    if (reasons.length && !review) problems.push(`轻量模式下本次改动须先独立复审，再带 --review "<复审者>：通过" --review-commit <被审提交完整提交号> 合并：${reasons.join('；')}`);
     if (review) {
-      if (method === 'rebase') problems.push('rebase 合并写不进合并提交说明，复审结论无处留痕：改用 --method squash 或 merge');
       const bound = bindReview(root, config, reviewCommit, st.head);
       if (bound.problem) problems.push(bound.problem);
       else {
-        reviewLine = `独立复审：${review}（被审提交 ${bound.sha.slice(0, 12)}）`;
+        reviewLine = `独立复审：${review}（被审提交 ${bound.sha}）`;
         notes.push(reviewLine);
         if (bound.note) notes.push(bound.note);
       }
@@ -252,10 +270,17 @@ function mergeLocked(root, no, gh, config, method, expectHead, expectBaseRef, re
     }
   }
   if (problems.length > 0) return { ok: false, problems, notes, head: st.head, ci: st.ci };
+  // 复审结论写成 PR 评论：不覆盖仓库默认的合并提交正文，三种合并方式都能留痕；写不进去就不合并
+  if (reviewLine) {
+    try {
+      runGh(gh, ['pr', 'comment', no, '--body', reviewLine], root);
+    } catch (error) {
+      return { ok: false, problems: ['复审结论写不进 PR 评论，未合并：' + error.message], notes, head: st.head, ci: st.ci };
+    }
+  }
   let requestError;
   try {
-    const body = reviewLine ? ['--body', reviewLine] : [];
-    runGh(gh, ['pr', 'merge', no, `--${method}`, '--match-head-commit', st.head, '--delete-branch', ...body], root);
+    runGh(gh, ['pr', 'merge', no, `--${method}`, '--match-head-commit', st.head, '--delete-branch'], root);
   } catch (error) {
     requestError = error;
   }
@@ -315,7 +340,7 @@ export function parseMergeArgs(argv) {
   for (; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--update') update = true;
-    else if (arg === '--review') review = checkReview(value('--review'));
+    else if (arg === '--review') review = value('--review');
     else if (arg === '--review-commit') reviewCommit = value('--review-commit');
     else if (arg === '--method') {
       method = argv[++i];
@@ -325,11 +350,9 @@ export function parseMergeArgs(argv) {
     } else if (arg.startsWith('-') || pr !== undefined) throw new Error('未知参数：' + arg);
     else pr = arg;
   }
-  if ((review === undefined) !== (reviewCommit === undefined)) throw new Error('--review 与 --review-commit 须一起给：结论要绑定被审提交');
-  // 在 --update 更新远端分支之前就拒绝：rebase 合并写不进复审结论（锁内另有同样的复核）
-  if (review !== undefined && method === 'rebase') throw new Error('带 --review 时不能用 rebase 合并（写不进合并提交说明，复审结论无处留痕）：改用 --method squash 或 merge');
+  checkReviewArgs({ review, reviewCommit });
   // 只在给了复审结论时带上这两项：返回形状对旧调用方保持不变
-  return { pr: prNumber(pr), method, waitMinutes: minutes ?? (update ? CI_WAIT_DEFAULT_MINUTES : null), update, ...(review === undefined ? {} : { review, reviewCommit }) };
+  return { pr: prNumber(pr), method, waitMinutes: minutes ?? (update ? CI_WAIT_DEFAULT_MINUTES : null), update, ...checkReviewArgs({ review, reviewCommit }) };
 }
 
 /** 将配置的基准分支拆成 fetch 的远端和分支名；远端默认分支通过符号引用解析。 */
@@ -505,6 +528,7 @@ export function mergeWithUpdate({ root, pr, method = 'squash', minutes = CI_WAIT
     const no = prNumber(pr);
     const waitMs = parseWaitCi(minutes) * 60000;
     if (!METHODS.includes(method)) throw new Error(`合并方式只能是 ${METHODS.join('、')}（当前 ${method}）`);
+    ({ review, reviewCommit } = checkReviewArgs({ review, reviewCommit })); // 取队列锁、更新远端之前
     return withLock(root, 'merge-queue', () => {
       const config = loadConfig(root);
       assertPolicy(config);

@@ -4,7 +4,7 @@
 
 ### 运行模式（`engineering.config.json` 的 `modules.gate.mode`）
 
-- **`lite`（新装默认，轻量高速）**：三档分流（L1 快改 / L2 常规功能 / L3 完整设计）；开发期功能分支自由推送，仍禁止直推主干；不强制 `export` 注释、手工变异检查与 `ek-review/1` JSON 登记；各档都走短分支 → PR → CI，合并只经 `node scripts/engineering/gate/merge.mjs <PR>`（核对最终提交 CI 全绿，免 JSON 登记；改动碰到敏感文件或超过规模阈值时须带 `--review "<复审者>：通过[，说明]" --review-commit <被审提交>`，L1 也不例外）。
+- **`lite`（新装默认，轻量高速）**：三档分流（L1 快改 / L2 常规功能 / L3 完整设计）；开发期功能分支自由推送，仍禁止直推主干；不强制 `export` 注释、手工变异检查与 `ek-review/1` JSON 登记；各档都走短分支 → PR → CI，合并只经 `node scripts/engineering/gate/merge.mjs <PR>`（核对最终提交 CI 全绿，免 JSON 登记；改动碰到敏感文件或超过规模阈值时须带 `--review "<复审者>：通过" --review-commit <被审提交完整提交号>`，L1 也不例外）。
 - **`strict`（可选，强合规审计；未写 `mode` 的老项目默认兼容）**：启用完整推送闸门（`gate.mjs` / `verify.mjs`）、`ek-review/1` JSON 登记（`review.mjs`）、`merge.mjs` 合并锁、`post-edit` 实时提醒与轮次收口。把 `modules.gate.mode` 改为 `"strict"` 即可切回（注释检查默认随模式恢复；`fullTests` 为 `ci` 的项目同时把 `reviewFlow` 改为 `"pr"`，否则配置报错并给出提示）。
 
 ### 流程地图

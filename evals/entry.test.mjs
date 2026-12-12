@@ -316,7 +316,13 @@ test('复审细则交叉引用与交付顺序：strict 任务书指向 strict-re
   assert.ok(!review.includes('...HEAD`'), '轻量任务书不能让复审者审会变动的 HEAD');
   const skill = read(`${ENTRY_DIR}/SKILL.md`);
   assert.match(skill, /已有项目没装工程套件：不自动装/);
-  assert.match(skill, /git switch -c <分支> origin\/<主干>/);
+  assert.match(skill, /git switch -c <分支> <远端>\/<主干>/);
+  assert.match(skill, /已有项目的高危变更[^\n]*不装底座/);
+  assert.match(skill, /`strict`（含未写 `mode` 的老项目）按 \[strict-review\.md\]/);
+  assert.ok(!strictReview.includes('references/review.md`'), 'strict 任务书旁的实际路径不能指向轻量 review.md');
+  assert.ok(!/engineering-kit\/references\/process\.md\) 第 4 节/.test(strictReview), 'strict 的登记与轮次说明须指向 strict-process.md 第 4 节');
+  assert.match(review, /git merge-base/);
+  assert.match(review, /git show \{被审提交完整哈希\}/);
   assert.match(skill, /`strict` 的 `pre-push` 流程例外：推送前须先完成下一步的独立复审并登记/);
-  assert.match(skill, /--review "<复审者>：通过\[，说明\]" --review-commit <被审提交>/);
+  assert.match(skill, /--review "<复审者>：通过" --review-commit <被审提交完整提交号>/);
 });

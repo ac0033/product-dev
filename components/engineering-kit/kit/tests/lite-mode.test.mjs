@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { baseProtected, normalizeConfig, toFlat, toProfile } from '../gate/config.mjs';
 import { checkComments } from '../gate/check-comments.mjs';
 import { verify, verifyPush } from '../gate/verify.mjs';
-import { mergePr, parseMergeArgs } from '../gate/merge.mjs';
+import { mergePr, mergeWithUpdate, parseMergeArgs } from '../gate/merge.mjs';
 import { ciView, commitAll, featureRepo, greenCheck, mergedPrGh, write } from './helpers.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -143,6 +143,7 @@ function litePr(files, baseConfig = {}) {
   const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
   return { root, head };
 }
+const H40 = 'a'.repeat(40);
 const mergeCall = (gh) => gh.calls.find((a) => a[0] === 'pr' && a[1] === 'merge');
 
 test('lite 合并：小改动 CI 全绿即合并，不要求复审登记，仍绑定最终提交', () => {
@@ -174,10 +175,13 @@ test('lite 合并：碰到敏感文件时须带独立复审结论，带了才合
     assert.ok(res.problems.some((p) => p.includes('--review') && p.includes(rel)), res.problems.join('\n'));
     assert.equal(mergeCall(gh), undefined);
     const gh2 = mergedPrGh(ciView(head));
-    const ok = mergePr({ root, pr: '7', gh: gh2, review: 'codex：通过，无高中级问题', reviewCommit: head });
+    const ok = mergePr({ root, pr: '7', gh: gh2, review: 'codex：通过', reviewCommit: head });
     assert.equal(ok.ok, true, ok.problems.join('\n'));
     const call = mergeCall(gh2);
-    assert.match(call[call.indexOf('--body') + 1], /独立复审：codex：通过，无高中级问题/);
+    assert.ok(!call.includes('--body'), '不覆盖仓库默认的合并提交正文');
+    const comment = gh2.calls.find((a) => a[0] === 'pr' && a[1] === 'comment');
+    assert.match(comment[comment.indexOf('--body') + 1], new RegExp(`独立复审：codex：通过（被审提交 ${head}）`));
+    assert.ok(gh2.calls.indexOf(comment) < gh2.calls.indexOf(call), '复审留痕先于合并请求');
   }
 });
 
@@ -193,11 +197,12 @@ test('lite 合并：改动文件数或行数超过阈值时须带独立复审结
 });
 
 test('lite 合并：--review 须写明复审者与通过结论并配 --review-commit，缺值、读到下一个选项、写着不通过都报错', () => {
-  const args = parseMergeArgs(['7', '--review', 'sonnet：通过', '--review-commit', 'abc1234']);
+  const args = parseMergeArgs(['7', '--review', 'sonnet：通过', '--review-commit', H40]);
   assert.equal(args.review, 'sonnet：通过');
-  assert.equal(args.reviewCommit, 'abc1234');
+  assert.equal(args.reviewCommit, H40);
   for (const bad of [['7', '--review', ' '], ['7', '--review'], ['7', '--review', '--update'], ['7', '--review', '没有冒号'], ['7', '--review', 'codex：不通过'],
-    ['7', '--review', 'codex：通过'], ['7', '--review-commit', 'abc1234'], ['7', '--review', 'codex：通过', '--review-commit', '--update']]) {
+    ['7', '--review', 'codex：通过'], ['7', '--review-commit', H40], ['7', '--review', 'codex：通过', '--review-commit', '--update'],
+    ['7', '--review', 'codex：通过', '--review-commit', 'abc1234'], ['7', '--review', 'codex：通过', '--review-commit', 'HEAD']]) {
     assert.throws(() => parseMergeArgs(bad), /--review/, bad.join(' '));
   }
   assert.equal(parseMergeArgs(['7']).review, undefined);
@@ -220,15 +225,14 @@ test('lite 合并：复审结论绑定被审提交，之后又有代码提交时
   assert.equal(ok.ok, true, ok.problems.join('\n'));
 });
 
-test('lite 合并：被配置成文档的结构性敏感路径（.github/、规则文件）仍要求复审；rebase 写不进复审结论时拒绝', () => {
+test('lite 合并：被配置成文档的结构性敏感路径（.github/、规则文件）仍要求复审；复审结论记在 PR 评论里，rebase 同样留痕', () => {
   const { root, head } = litePr({ '.github/PULL_REQUEST_TEMPLATE.md': '模板\n' });
   const res = mergePr({ root, pr: '7', gh: mergedPrGh(ciView(head)) });
   assert.equal(res.ok, false, '.github 下的 md 即使匹配 reviewIgnore 也要复审');
   const gh = mergedPrGh(ciView(head));
   const rebase = mergePr({ root, pr: '7', gh, method: 'rebase', review: 'codex：通过', reviewCommit: head });
-  assert.equal(rebase.ok, false);
-  assert.ok(rebase.problems.some((p) => p.includes('rebase')), rebase.problems.join('\n'));
-  assert.equal(mergeCall(gh), undefined);
+  assert.equal(rebase.ok, true, 'rebase 也能合并：复审结论记在 PR 评论里，不依赖合并提交正文');
+  assert.ok(gh.calls.some((a) => a[0] === 'pr' && a[1] === 'comment'));
 });
 
 test('config：commentMode 默认随模式（lite 关、strict 开）；新装模板只改 mode 即恢复注释检查；strict 下 fullTests ci 配 pre-push 报错时给出切换指引', () => {
@@ -240,21 +244,55 @@ test('config：commentMode 默认随模式（lite 关、strict 开）；新装�
   assert.equal(normalizeConfig(strict).commentMode, 'header+exports');
   assert.equal(normalizeConfig({ mode: 'lite' }).commentMode, 'off');
   assert.equal(normalizeConfig({ mode: 'lite', commentMode: 'header' }).commentMode, 'header', '显式写了就按写的');
-  assert.equal(toProfile(normalizeConfig({ mode: 'lite' })).rules.commentMode, undefined, '写回新格式时不把 lite 的默认值固化');
+  assert.equal(toProfile({ mode: 'lite' }).rules.commentMode, undefined, '写回新格式时不把 lite 的默认值固化');
   const ci = structuredClone(tpl);
   Object.assign(ci.modules.gate, { mode: 'strict', fullTests: 'ci', ciRunner: 'github-hosted', reviewFlow: 'pre-push' });
   assert.throws(() => normalizeConfig(ci), /从 lite 切到 strict/);
 });
 
 test('lite 合并：复审结论只认显式“通过”，待定、未完成、停止合并等都拒绝', () => {
-  for (const ok of ['codex：通过', 'codex：通过，无高中级问题', 'sonnet: pass']) assert.equal(parseMergeArgs(['7', '--review', ok, '--review-commit', 'abc']).review, ok);
-  for (const bad of ['codex：待复核', 'codex：未完成', 'codex：暂停合并', 'codex：有中级问题', 'codex：通过？待定']) {
-    assert.throws(() => parseMergeArgs(['7', '--review', bad, '--review-commit', 'abc']), /--review/, bad);
+  for (const ok of ['codex：通过', 'sonnet: pass', 'codex：PASS']) assert.equal(parseMergeArgs(['7', '--review', ok, '--review-commit', H40]).review, ok);
+  for (const bad of ['codex：待复核', 'codex：未完成', 'codex：暂停合并', 'codex：有中级问题', 'codex：通过？待定', 'codex：通过，测试通过但复审还在进行', 'codex：通过了一半']) {
+    assert.throws(() => parseMergeArgs(['7', '--review', bad, '--review-commit', H40]), /--review/, bad);
   }
 });
 
-test('lite 合并：带复审的 rebase 在参数解析时就拒绝，不去更新 PR', () => {
-  assert.throws(() => parseMergeArgs(['7', '--update', '--method', 'rebase', '--review', 'codex：通过', '--review-commit', 'abc']), /rebase/);
+test('lite 合并：排队入口在取锁、更新远端之前就校验复审参数，不合格时不调用 gh', () => {
+  const { root, head } = litePr({ 'src/feature.ts': 'export const feature = 1;\n' });
+  for (const bad of [{ review: 'codex：待定', reviewCommit: head }, { review: 'codex：通过' }, { review: 'codex：通过', reviewCommit: head.slice(0, 7) }]) {
+    const gh = mergedPrGh(ciView(head));
+    const res = mergeWithUpdate({ root, pr: '7', gh, ...bad });
+    assert.equal(res.ok, false, JSON.stringify(bad));
+    assert.equal(gh.calls.length, 0, `参数不合格时不能调用 gh：${JSON.stringify(bad)}`);
+  }
+});
+
+test('lite 合并：被审提交须是完整提交号，分支名、HEAD、短号都不认', () => {
+  const { root, head } = litePr({ '.github/workflows/ci.yml': 'name: ci\n' });
+  for (const ref of ['HEAD', 'feat', head.slice(0, 12)]) {
+    const res = mergePr({ root, pr: '7', gh: mergedPrGh(ciView(head)), review: 'codex：通过', reviewCommit: ref });
+    assert.equal(res.ok, false, ref);
+  }
+});
+
+test('lite 合并：复审之后把结构性敏感文件改名移走（被识别为改名）也不沿用旧结论', () => {
+  const { root, head } = litePr({ '.github/NOTES.md': '说明\n'.repeat(20), 'src/feature.ts': 'export const feature = 1;\n' }, { reviewIgnore: ['**/*.md'] });
+  fs.mkdirSync(path.join(root, 'docs'), { recursive: true });
+  execFileSync('git', ['mv', '.github/NOTES.md', 'docs/NOTES.md'], { cwd: root });
+  commitAll(root, '移走 .github 下的 md');
+  const late = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
+  const res = mergePr({ root, pr: '7', gh: mergedPrGh(ciView(late)), review: 'codex：通过', reviewCommit: head });
+  assert.equal(res.ok, false);
+  assert.ok(res.problems.some((p) => p.includes('重新复审')), res.problems.join('\n'));
+});
+
+test('config：配置互转保留 commentMode 是否显式写过（lite 显式 off 保留，lite 缺省不固化）', () => {
+  assert.equal(toProfile({ mode: 'lite', commentMode: 'off' }).rules.commentMode, 'off', '显式写的 off 保留');
+  assert.equal(toProfile({ mode: 'lite' }).rules.commentMode, undefined);
+  assert.equal(toProfile({ mode: 'strict' }).rules.commentMode, 'header+exports', 'strict 照旧写出');
+  const liteProfile = { profile: 2, modules: { gate: { mode: 'lite' } } };
+  assert.ok(!Object.hasOwn(toFlat(liteProfile), 'commentMode'), 'lite 缺省得到的 off 不写成显式值');
+  assert.equal(toFlat({ profile: 2, modules: { gate: { mode: 'lite' } }, rules: { commentMode: 'off' } }).commentMode, 'off');
 });
 
 test('lite 合并：复审之后改了被配置成文档的结构性敏感文件，不沿用旧结论', () => {

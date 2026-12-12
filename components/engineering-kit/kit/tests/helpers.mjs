@@ -259,7 +259,7 @@ export function ciGh(view, handlers = {}) {
 
 /** 常规合并夹具：请求成功，后续查询确认 MERGED。 */
 export function mergedPrGh(view) {
-  return ciGh(view, { merge: () => ({ status: 0, stdout: '', stderr: '' }) });
+  return ciGh(view, { merge: () => ({ status: 0, stdout: '', stderr: '' }), comment: () => ({ status: 0, stdout: '', stderr: '' }) });
 }
 
 export function ciReviewOptions(root, head, kind = 'code', data = {}) {
