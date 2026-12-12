@@ -14,7 +14,7 @@ import { baseProtected, normalizeConfig, toFlat, toProfile } from '../gate/confi
 import { checkComments } from '../gate/check-comments.mjs';
 import { verify, verifyPush } from '../gate/verify.mjs';
 import { mergePr, mergeWithUpdate, parseMergeArgs } from '../gate/merge.mjs';
-import { ciGh, ciView, commitAll, featureRepo, git as repoGit, greenCheck, heldLocks, mergedPrGh, tmpDir, write } from './helpers.mjs';
+import { ciClock, ciGh, ciView, commitAll, featureRepo, git as repoGit, greenCheck, heldLocks, mergedPrGh, pendingCheck, tmpDir, write } from './helpers.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOOK_PRE_BASH = path.join(HERE, '..', 'hooks', 'pre-bash.mjs');
@@ -383,8 +383,16 @@ test('lite 排队合并：复审结论能绑定当前 PR 头（被审提交就�
 test('lite 排队合并：PR 落后主干时，复审通过后干净更新分支，复审结论沿用到更新后的新提交再合并', () => {
   const { root, head, remote } = liteQueuedPr({ behind: true });
   let current = head;
+  let newHeadReads = 0;
+  let newHeadGreenAt = null;
   const ok = () => ({ status: 0, stdout: '', stderr: '' });
-  const gh = ciGh(() => ciView(current), {
+  // 旧头的 CI 一直是绿的；更新后的新头先待定两次读取再转绿：合并只能在新头转绿之后发出
+  const gh = ciGh(() => {
+    if (current === head) return ciView(head, [greenCheck]);
+    if (++newHeadReads <= 2) return ciView(current, [pendingCheck]);
+    newHeadGreenAt ??= gh.calls.length - 1;
+    return ciView(current, [greenCheck]);
+  }, {
     // GitHub 的 update-branch：把主干干净合进 PR 分支，PR 引用前进到新的合并提交
     api: () => {
       repoGit(root, ['merge', '-q', '--no-ff', '--no-edit', 'main']);
@@ -395,8 +403,10 @@ test('lite 排队合并：PR 落后主干时，复审通过后干净更新分支
     merge: ok,
     comment: ok,
   });
-  const res = mergeWithUpdate({ root, pr: '7', gh, review: 'codex：通过', reviewCommit: head });
+  const clock = ciClock();
+  const res = mergeWithUpdate({ root, pr: '7', gh, review: 'codex：通过', reviewCommit: head, ...clock });
   assert.equal(res.ok, true, res.problems.join('\n'));
+  assert.ok(clock.sleeps.length >= 1, '新头 CI 待定时等待过');
   assert.notEqual(current, head, '分支已更新到新的合并提交');
   assert.equal(repoGit(remote, ['rev-parse', 'refs/pull/7/head']).trim(), current);
   const update = gh.calls.find((a) => a[0] === 'api');
@@ -406,6 +416,7 @@ test('lite 排队合并：PR 落后主干时，复审通过后干净更新分支
   const comment = gh.calls.find((a) => a[0] === 'pr' && a[1] === 'comment');
   assert.match(comment[comment.indexOf('--body') + 1], new RegExp(`独立复审：codex：通过（被审提交 ${head}）`), '留痕仍记录原被审提交');
   assert.ok(gh.calls.indexOf(update) < gh.calls.indexOf(comment) && gh.calls.indexOf(comment) < gh.calls.indexOf(merge), '先更新，再留痕，再合并');
+  assert.ok(newHeadGreenAt !== null && gh.calls.indexOf(merge) > newHeadGreenAt, '新头先待定后转绿，合并请求在转绿的读取之后才发出');
   assert.deepEqual(heldLocks(root), []);
 });
 

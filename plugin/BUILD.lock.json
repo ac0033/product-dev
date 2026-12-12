@@ -9,7 +9,7 @@
       "license": "MIT",
       "changes": "头部去掉 disable-model-invocation，加 user-invocable: false",
       "fileCount": 81,
-      "sha256": "e0ed620f74fc6cc5465226eb217c0c2c7be236e747c4131ba502fafa5dddb936"
+      "sha256": "d923e64b20fdfbdf8ac39455db3fe7f48e3add3da76ce2c0a1d955a6e78a3dd7"
     },
     {
       "id": "product-design-orchestrator",

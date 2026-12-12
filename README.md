@@ -117,7 +117,7 @@ codex plugin add product-dev@ac0033-skills
 
 L1 Quick 处理单模块低风险的小新增、小改动、简单 bug 和只改文档；L2 Standard 处理常规功能和需要先定位根因的复杂 bug；L3 Full 处理新产品和高危架构变更。你可以一句话直接指定档位；L1 做的过程中超出单模块、触及核心接口或安全，会提示升到 L2 或 L3。
 
-<a href="docs/images/routes.png"><img src="docs/images/routes.png" width="750" alt="分流总图。恢复现场后判断档位：低风险走 L1 快改，常规功能或复杂 bug 走 L2，新产品或高危架构走 L3，另有装或升级工程套件的单独路线。L1 超出单模块时升档。三档都经自查、PR 与 CI，再到独立复审与 merge.mjs 合并；L1 默认免复审，碰到敏感文件或大改动时机械升档，先复审再合并。"></a>
+<a href="docs/images/routes.png"><img src="docs/images/routes.png" width="750" alt="分流总图。恢复现场后判断档位：低风险走 L1 快改，常规功能或复杂 bug 走 L2，新产品或高危架构走 L3，另有装或升级工程套件的单独路线。L1 超出单模块时升档。三档都经自查、PR 与 CI，再到独立复审与合并（装了套件的项目经 merge.mjs，图示复审顺序适用于 PR 流程，strict 的 pre-push 流程在推送前复审并登记）；L1 默认免复审，碰到敏感文件或大改动时机械升档，先复审再合并。"></a>
 
 ### L1 · 快改、小修、只改文档
 
@@ -141,13 +141,13 @@ L1 Quick 处理单模块低风险的小新增、小改动、简单 bug 和只改
 
 较复杂的任务先拆成可独立验证的切片，再逐片测试先行开发。自查与测试通过后推 PR 等 CI；`fullTests` 为 `ci` 的项目，全量结果以 PR 上的 CI 为准。`lite` 下做 1 次轻量独立复审（L3 加安全清单），`strict` 下按 `ek-review/1` 登记。图中采用 PR 复审顺序；`strict` 且配置为 `pre-push` 的项目，独立复审在推送前完成并登记。复审要修时回到逐片开发，修齐再合并。生产发布与回滚须单独授权。
 
-<a href="docs/images/delivery.png"><img src="docs/images/delivery.png" width="750" alt="共用交付流程图。任务拆解（较复杂时）、逐片 TDD 开发、自查与测试及 CI，再到独立复审：lite 做一次轻量复审，strict 按 ek-review/1 登记，pre-push 流程的复审先于推送；复审要修时回到逐片开发，通过后经 merge.mjs 合并与收工，获授权时再做验收与发布。"></a>
+<a href="docs/images/delivery.png"><img src="docs/images/delivery.png" width="750" alt="共用交付流程图。任务拆解（较复杂时）、逐片 TDD 开发、自查与测试及 CI，再到独立复审：lite 做一次轻量复审，strict 按 ek-review/1 登记，pre-push 流程的复审先于推送；复审要修时回到逐片开发，通过后合并与收工（装了套件的项目经 merge.mjs，未装套件的沿用项目自己的入口），获授权时再做验收与发布。"></a>
 
 ### 修 bug · 简单走 L1，复杂走 L2
 
 先稳定复现并定位根因，只读排查可先做，改文件前须获批并开分支。属于需求缺口的转 L2 加功能路线；属于实现故障的，用失败回归测试固定问题，做最小修复并查同类与调用方。简单单模块 bug 免独立复审（合并入口判定须复审的除外），跨模块或涉及数据、权限的做独立复审，回归测试随修复入库。
 
-<a href="docs/images/bug-fix.png"><img src="docs/images/bug-fix.png" width="727" alt="修 bug 流程图。复现并定位根因，需求缺口转 L2 加功能路线，实现故障则写失败回归测试、做最小修复、查同类与调用方，再自查、复审与合并，简单单模块 bug 默认免复审、碰到敏感文件或大改动时升档复审，回归测试入库。"></a>
+<a href="docs/images/bug-fix.png"><img src="docs/images/bug-fix.png" width="727" alt="修 bug 流程图。复现并定位根因，需求缺口转 L2 加功能路线，实现故障则写失败回归测试、做最小修复、查同类与调用方，再自查、复审与合并，简单单模块 bug 默认免复审；跨模块、涉及数据或权限，或碰到敏感文件、大改动的须复审，回归测试入库。"></a>
 
 ### 装或升级工程套件 · 先问环境再安装
 

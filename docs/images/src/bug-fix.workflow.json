@@ -75,7 +75,7 @@
       "col": 3,
       "type": "security",
       "label": "自查、复审与合并",
-      "sublabel": "简单单模块默认免复审；敏感或大改动升档"
+      "sublabel": "单模块默认免复审；跨模块、敏感、大改动须复审"
     },
     {
       "id": "regress",
