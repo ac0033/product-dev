@@ -3,8 +3,10 @@
   "profile": 2,
   "modules": {
     "gate": {
-      "_说明": "protectBase 控制是否禁止直接更新或删除基准分支；不写时取决于 reviewFlow，pr 默认禁止，pre-push 默认允许，也可以显式设为 true 或 false。",
+      "_说明": "mode 控制套件模式：lite（新装默认，轻量高速：开发期功能分支自由推送、关闭编辑钩子与导出注释强拦、免 JSON 复审登记；合并仍只经 merge.mjs，核对最终提交 CI 全绿，碰到敏感文件或超过规模阈值时须带 --review 复审结论与 --review-commit 被审提交；lite 下 fullTests 可设为 ci）或 strict（强合规审计：完整推送闸门、JSON 复审登记与 merge.mjs 合并锁；老项目未写 mode 时默认按 strict 兼容）；protectBase 控制是否禁止直推基准分支（不写时 lite 模式与 pr 复审流程默认禁止，strict 下 pre-push 默认允许）。改回 strict 即可恢复全套硬闸门：注释检查默认随模式恢复，fullTests 为 ci 的项目同时把 reviewFlow 改为 pr。",
+      "mode": "lite",
       "base": "auto",
+      "protectBase": true,
       "testCommand": "npm test",
       "testEnv": {},
       "lockMaxAgeMinutes": 90,
@@ -32,7 +34,6 @@
     "statusValues": ["draft", "review", "active", "accepted", "superseded", "done", "archived"]
   },
   "rules": {
-    "reviewIgnore": ["docs/**/*.md", "README.md", "CHANGELOG.md"],
-    "commentMode": "header+exports"
+    "reviewIgnore": ["docs/**/*.md", "README.md", "CHANGELOG.md"]
   }
 }

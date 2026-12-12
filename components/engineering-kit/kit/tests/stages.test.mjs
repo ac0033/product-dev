@@ -298,6 +298,7 @@ test('配置来源：基准上还没有配置时如实说是工作区值；基�
 test('文档里“合并要等 CI 全部通过”的句子都带 ciRunner 为 none 的例外（无 CI 的项目没有这条），与环节表一致', () => {
   const files = [
     path.join(BUNDLE_ROOT, 'references', 'process.md'),
+    path.join(BUNDLE_ROOT, 'references', 'strict-process.md'), // 环节表与 pre-push 条款 0.13 起在这里
     path.join(BUNDLE_ROOT, 'kit', 'rules', 'AGENTS.block.md'),
   ];
   let seen = 0;
@@ -323,7 +324,7 @@ test('命令行真实运行：没给 tight 时按本机探测，结果与同一�
 });
 
 test('文档与代码对齐：process.md 的环节表里，每个环节的每项工作都有一行，工作名、去处关键词、谁定三栏与代码一致', () => {
-  const doc = fs.readFileSync(path.join(BUNDLE_ROOT, 'references', 'process.md'), 'utf8');
+  const doc = fs.readFileSync(path.join(BUNDLE_ROOT, 'references', 'strict-process.md'), 'utf8'); // 环节表 0.13 起在 strict-process.md
   const rows = docRows();
   assert.ok(rows.length >= 11, '环节表的行数');
   // 共用一行的工作必须显式列出：新增工作沿用已有行的文字，也要在这里改（有意识地改，而不是悄悄通过）

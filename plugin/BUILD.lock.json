@@ -8,8 +8,8 @@
       "version": "0.12.3",
       "license": "MIT",
       "changes": "头部去掉 disable-model-invocation，加 user-invocable: false",
-      "fileCount": 78,
-      "sha256": "42dd9b9e4b106cf221d1021e1286a44962c3cda53910798fbc9cea41e7d1f97c"
+      "fileCount": 81,
+      "sha256": "a541b636308817e4981b53ec39075d14c015447552c34d459298c7155c42abd2"
     },
     {
       "id": "product-design-orchestrator",
@@ -19,7 +19,7 @@
       "license": "MIT",
       "changes": "头部加 user-invocable: false；指向 ../../evals/cases.md 的链接改为仓库网址",
       "fileCount": 4,
-      "sha256": "6f8b3156925d954ca7fc03a241c33bd09dbe22f0b8b763aaf8771c399a8c893d"
+      "sha256": "1850de529466d4b5f745c28bfa284940d019cd10ecc40e2d007bf6c1952fd9ff"
     },
     {
       "id": "product-discovery-prd",

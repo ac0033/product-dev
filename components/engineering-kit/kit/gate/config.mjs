@@ -12,11 +12,14 @@
 
 /** 闸门使用的扁平字段名（与旧版 engineering.config.json 相同）。 */
 export const FLAT_KEYS = [
-  'base', 'sourceGlobs', 'testGlobs', 'reviewIgnore', 'commentMode', 'testCommand', 'testEnv',
+  'mode', 'base', 'sourceGlobs', 'testGlobs', 'reviewIgnore', 'commentMode', 'testCommand', 'testEnv',
   'reviewers', 'reviewMinChars', 'reviewSections', 'reviewKeyword', 'lockMaxAgeMinutes', 'reviewFlow', 'testGroups', 'maxReviewRounds', 'requiredChecks',
   'roundClosure', 'riskRegister', 'externalExecutors', 'externalExclude', 'fullTests', 'ciRunner', 'ciFallback', 'ciOs', 'session', 'parallel',
   'testLayers', 'testReports', 'protectBase',
 ];
+
+/** 工程套件运行模式：lite（轻量高速，默认新装模板）或 strict（强合规审计，兼容未写 mode 的老项目配置）。 */
+export const GATE_MODES = ['lite', 'strict'];
 
 /**
  * 扁平字段的缺省值。reviewIgnore 只放真正的纯说明文件（docs 下的 Markdown、根目录的 README 与 CHANGELOG）：
@@ -25,6 +28,7 @@ export const FLAT_KEYS = [
  * requiredChecks 为空表示 PR 上报告的每一项 CI 检查都是必需检查。externalExecutors 为空表示不允许外部复审（external-review.mjs）。
  */
 export const DEFAULTS = {
+  mode: 'strict',
   base: 'auto',
   sourceGlobs: [],
   testGlobs: [],
@@ -59,9 +63,9 @@ export const DEFAULTS = {
 /** 复审流程的合法取值：pre-push（推送前复审，推送核对只要求代码复审）或 pr（对 PR 最终提交做代码复审与一致性审：复审可以与 CI 并行开始；CI 全部通过后才登记、合并，经 merge.mjs 合并）。 */
 export const REVIEW_FLOWS = ['pre-push', 'pr'];
 
-/** 从生效配置返回是否禁止直推基准分支。未指定时沿用复审流程的默认策略，已展开的配置无需再校验。 */
+/** 从生效配置返回是否禁止直推基准分支。未指定时，lite 模式与 pr 流程默认保护基准分支。 */
 export function baseProtected(config) {
-  return config.protectBase ?? (config.reviewFlow === 'pr');
+  return config.protectBase ?? (config.mode === 'lite' || config.reviewFlow === 'pr');
 }
 
 /**
@@ -141,7 +145,7 @@ export function normalizeConfig(raw) {
 }
 
 /** 注释检查模式的合法取值。 */
-export const COMMENT_MODES = ['header', 'header+exports'];
+export const COMMENT_MODES = ['off', 'header', 'header+exports'];
 
 /**
  * 校验其余字段的类型（新旧两种结构展开后共用）：写错的类型会让某项检查静默失效（如 reviewMinChars 写成字符串，最少字数检查就不执行），
@@ -150,6 +154,7 @@ export const COMMENT_MODES = ['header', 'header+exports'];
 function checkTypes(eff) {
   const at = (k) => `engineering.config.json 的 ${k}`;
   const nonEmpty = (v) => typeof v === 'string' && v.trim() !== '';
+  if (!GATE_MODES.includes(eff.mode)) throw new Error(`${at('modules.gate.mode')} 只能是 ${GATE_MODES.join(' 或 ')}（当前 ${JSON.stringify(eff.mode)}）`);
   if (!nonEmpty(eff.base)) throw new Error(`${at('modules.gate.base')} 必须是非空字符串（当前 ${JSON.stringify(eff.base)}）`);
   if (eff.protectBase !== null && typeof eff.protectBase !== 'boolean') throw new Error('engineering.config.json 的 modules.gate.protectBase 必须是布尔值，或不写以沿用复审流程的默认值');
   if (!nonEmpty(eff.testCommand)) throw new Error(`${at('modules.gate.testCommand')} 必须是非空字符串（当前 ${JSON.stringify(eff.testCommand)}）`);
@@ -165,7 +170,7 @@ function checkTypes(eff) {
 }
 
 /**
- * 校验执行位置：fullTests、ciRunner 的取值；fullTests 为 ci 时须是 pr 流程（只有 pr 流程的合并入口核对 CI 在最终提交上全部通过，
+ * 校验执行位置：fullTests、ciRunner 的取值；fullTests 为 ci 时须是 pr 流程或 lite 模式（只有这两者的合并入口核对 CI 在最终提交上全部通过，
  * pre-push 流程不核对 CI，配成 ci 等于全量测试没有强制执行点），且 ciRunner 已声明为 github-hosted 或 self-hosted。不满足时报错，不静默降级。
  */
 function checkExecution(eff) {
@@ -187,7 +192,7 @@ function checkExecution(eff) {
   if (eff.session !== null && !SESSIONS.includes(eff.session)) throw new Error(`${env}.session 只能是 ${SESSIONS.join(' 或 ')}，或不写（当前 ${JSON.stringify(eff.session)}）`);
   if (eff.parallel !== null && !PARALLEL_MODES.includes(eff.parallel)) throw new Error(`${env}.parallel 只能是 ${PARALLEL_MODES.join(' 或 ')}，或不写（当前 ${JSON.stringify(eff.parallel)}）`);
   if (eff.fullTests === 'ci') {
-    if (eff.reviewFlow !== 'pr') throw new Error(`${where}.fullTests 为 ci 须搭配 pr 流程（reviewFlow: "pr"）：只有 pr 流程的合并入口核对 CI 全部通过，pre-push 流程不核对 CI`);
+    if (eff.reviewFlow !== 'pr' && eff.mode !== 'lite') throw new Error(`${where}.fullTests 为 ci 须搭配 pr 流程（reviewFlow: "pr"）或 lite 模式：只有这两者的合并入口核对 CI 全部通过，strict 的 pre-push 流程不核对 CI；从 lite 切到 strict 时，同时把 reviewFlow 改成 "pr"，或把 fullTests 改回 "local"`);
     if (eff.ciRunner !== 'github-hosted' && eff.ciRunner !== 'self-hosted') {
       throw new Error(`${where}.fullTests 为 ci 须声明 ciRunner 为 github-hosted 或 self-hosted（当前 ${JSON.stringify(eff.ciRunner)}）`);
     }
@@ -257,6 +262,15 @@ function pick(obj, key, where) {
   return obj[key];
 }
 
+/**
+ * 注释检查模式的默认值随运行模式：lite 默认关闭（off），strict 默认 header+exports；显式写了就按写的。
+ * 这样新装项目从 lite 切到 strict 只改 mode，注释检查就恢复，不会残留 lite 的关闭设置。
+ */
+function commentModeOf(obj, mode, where) {
+  if (Object.hasOwn(obj, 'commentMode') && obj.commentMode !== undefined) return pick(obj, 'commentMode', where);
+  return mode === 'lite' ? 'off' : DEFAULTS.commentMode;
+}
+
 /** 展开两种结构（取值校验由 normalizeConfig 统一做）。 */
 function expand(raw) {
   if (!isObject(raw)) throw new Error('engineering.config.json 必须是 JSON 对象');
@@ -267,6 +281,7 @@ function expand(raw) {
     return {
       ...DEFAULTS,
       ...raw,
+      commentMode: commentModeOf(raw, pick(raw, 'mode', ''), ''),
       layout: { ...LAYOUT_DEFAULTS, ...(prof.layout || {}), sourceGlobs: pick(raw, 'sourceGlobs', ''), testGlobs: pick(raw, 'testGlobs', '') },
       hygiene: { ...HYGIENE_DEFAULTS, ...(prof.hygiene || {}) },
     };
@@ -283,6 +298,7 @@ function expand(raw) {
   const lay = { ...LAYOUT_DEFAULTS, ...layout };
   const hyg = { ...HYGIENE_DEFAULTS, ...hygiene };
   return {
+    mode: pick(gate, 'mode', 'modules.gate'),
     base: pick(gate, 'base', 'modules.gate'),
     testCommand: pick(gate, 'testCommand', 'modules.gate'),
     testEnv: pick(gate, 'testEnv', 'modules.gate'),
@@ -311,7 +327,7 @@ function expand(raw) {
     sourceGlobs: pick(layout, 'sourceGlobs', 'layout'),
     testGlobs: pick(layout, 'testGlobs', 'layout'),
     reviewIgnore: pick(rules, 'reviewIgnore', 'rules'),
-    commentMode: pick(rules, 'commentMode', 'rules'),
+    commentMode: commentModeOf(rules, pick(gate, 'mode', 'modules.gate'), 'rules'),
     layout: lay,
     hygiene: hyg,
   };
@@ -325,6 +341,7 @@ export function toProfile(flat, { keepZeroMinChars = false } = {}) {
   const f = normalizeConfig(flat);
   const { sourceGlobs, testGlobs, stages, topLevelAllowed } = { ...f.layout, sourceGlobs: f.sourceGlobs, testGlobs: f.testGlobs };
   const gate = { base: f.base, testCommand: f.testCommand, testEnv: f.testEnv, lockMaxAgeMinutes: f.lockMaxAgeMinutes, reviewFlow: f.reviewFlow, fullTests: f.fullTests };
+  if (f.mode !== DEFAULTS.mode) gate.mode = f.mode;
   if (f.ciRunner !== null) gate.ciRunner = f.ciRunner;
   if (f.protectBase !== null) gate.protectBase = f.protectBase;
   if (f.ciFallback !== null) gate.ciFallback = f.ciFallback;
@@ -353,7 +370,8 @@ export function toProfile(flat, { keepZeroMinChars = false } = {}) {
     },
     layout: { sourceGlobs, testGlobs, stages, topLevelAllowed },
     hygiene: { ...f.hygiene },
-    rules: { reviewIgnore: f.reviewIgnore, commentMode: f.commentMode },
+    // commentMode 只在显式写过时写回：缺省值随模式变化，写成显式值会让切换模式后仍沿用旧模式的设置
+    rules: { reviewIgnore: f.reviewIgnore, ...(Object.hasOwn(flat ?? {}, 'commentMode') ? { commentMode: f.commentMode } : {}) },
   };
 }
 
@@ -366,6 +384,9 @@ export function toFlat(profile) {
   const out = {};
   for (const k of FLAT_KEYS) out[k] = eff[k];
   if (eff.protectBase === null) delete out.protectBase;
+  // commentMode 缺省时不写成显式值（同 toProfile）
+  if (!Object.hasOwn(profile?.rules ?? {}, 'commentMode')) delete out.commentMode;
+  if (!Object.hasOwn(profile?.modules?.gate ?? {}, 'mode') && eff.mode === DEFAULTS.mode) delete out.mode;
   // 回滚时保留显式配置，未启用收口的旧项目维持原有扁平字段。
   for (const key of ['roundClosure', 'riskRegister']) {
     if (!Object.hasOwn(profile?.modules?.review ?? {}, key) && eff[key] === DEFAULTS[key]) delete out[key];

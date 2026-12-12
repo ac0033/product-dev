@@ -747,7 +747,8 @@ function main() {
   if (kind === 'merge') {
     console.error(
       '拒绝：不得直接合并 PR。请用合并入口：node scripts/engineering/gate/merge.mjs <PR>' +
-        '（核对 CI 在最终提交上全部通过、代码复审与一致性审记录后才合并；需 modules.gate.reviewFlow 为 pr，未启用的项目按项目约定的入口合并）。',
+        '（核对 CI 在最终提交上全部通过后才合并：strict 的 pr 流程另核对代码复审与一致性审记录；lite 模式免登记，改动碰到敏感文件或超过规模阈值时带 --review "<复审者>：通过" --review-commit <被审提交完整提交号>；' +
+        'strict 的 pre-push 流程按项目约定的入口合并）。lite 与 strict 都不放行直接合并，按会话目录判断模式会让宽松配置穿透到别的仓库。',
     );
     process.exit(2);
   }

@@ -21,6 +21,7 @@ function main() {
   const root = repoRoot(cwd);
   const rel = path.relative(root, abs).replace(/\\/g, '/');
   const config = loadConfig(root);
+  if (config.mode === 'lite') process.exit(0);
   if (!isSourceFile(rel, config)) process.exit(0);
   const exempt = loadExempt(root);
   const problems = [
