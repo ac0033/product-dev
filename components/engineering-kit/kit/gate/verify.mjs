@@ -76,6 +76,9 @@ export function verify({ root, config = loadConfig(root) }) {
 
 /** verify 的核对本身（配置由调用方读取）。 */
 function verifyWith(root, config) {
+  if (config.mode === 'lite') {
+    return { ok: true, problems: [], note: '轻量模式（mode=lite）：开发期功能分支允许自由推送，请在合并前确保测试与复审通过' };
+  }
   const exempt = loadExempt(root);
   const { baseRev, changed, scope, reviewIgnore } = gateScope(root, config);
   const sources = changed.filter((f) => isSourceFile(f, config) && !isIgnoredDoc(f, reviewIgnore));
@@ -186,8 +189,8 @@ export function pushRefProblems(root, config, updates) {
   const problems = [];
   for (const u of branches) {
     if (u.remoteRef === protectedRef) {
-      const cause = config.protectBase === true ? 'protectBase 已开启' : '复审流程为 pr';
-      const entry = config.reviewFlow === 'pr' ? 'merge.mjs 合并入口' : '项目约定的合并入口';
+      const cause = config.protectBase === true ? 'protectBase 已开启' : config.mode === 'lite' ? '轻量模式默认保护基准分支' : '复审流程为 pr';
+      const entry = config.mode === 'lite' ? 'PR 与 CI 通过后合并' : config.reviewFlow === 'pr' ? 'merge.mjs 合并入口' : '项目约定的合并入口';
       problems.push(`不允许直接推送基准分支 ${protectedRef.slice('refs/heads/'.length)}（${cause}）：走功能分支 → PR → ${entry}；确要例外，先经 PR 在主干上把 modules.gate.protectBase 改为 false`);
       continue;
     }

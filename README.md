@@ -8,11 +8,11 @@
 
 ## Product Dev 怎么推进一次任务
 
-你从**同一个入口**描述目标、现状和想先做到哪一步。Product Dev 判断需要哪些阶段，沿用项目已有的规则和检查，并把前一阶段确认的结果带进下一阶段。
+你从**同一个入口**描述目标、现状和想先做到哪一步。Product Dev 默认采用 **`lite` 轻量高速模式**（开发期功能分支自由推送、关闭高频编辑打扰、按三档路由推进；仍硬保护主干与敏感操作授权），需要强合规审计（`ek-review/1` JSON 登记、推送前全量闸门、`merge.mjs` 合并锁）时，把项目 `engineering.config.json` 的 `modules.gate.mode` 改为 `"strict"` 即可一键切换或回退。
 
-1. **判断路线。** 先读项目规则、工作区和已有记录。新项目从需求开始，加功能先梳理现有行为，修 bug 先复现。低风险的小新增、小改动、纯文档和套件维护有各自的短路线。
-2. **推进当前阶段。** 例如做新产品时，先确认需求，再做原型走查和架构设计。功能改动进入开发前，先写清验收标准。你也可以只做设计、复审或验收中的一段。
-3. **交付可核对的结果。** 每阶段有产物和通过条件，交接时说明已完成、已验证和待确认的事项。接着做以前的任务时，可以直接提供相关分支、PR 或设计文档。
+1. **三档分流。** 先只读恢复现场，按风险分流到 **L1 Quick**（单模块快改/小修/纯文档，免独立子代理复审）、**L2 Standard**（日常常规功能/复杂 bug，只读探索澄清 → 方案确认一次 → 开分支 TDD → 1 次轻量独立复审）或 **L3 Full**（新产品/高危架构，先定需求与方案再一次性装底座，附安全清单）。用户一句话即可直接指定档位。
+2. **轻量推进与验证。** 改代码坚持 TDD 测试先行，开发期只跑受影响快测、允许自由推草稿分支；合并前由测试/CI 与该档要求的独立复审把关，不绕过失败检查。
+3. **交付与沉淀。** 合并后清理分支与临时文件，按四段格式汇报（已完成 / 已验证 / 未执行或遗留 / 用户需知）；有价值的排错经验可精简记入 `docs/solutions/` 供后续复用。
 
 ## 快速开始
 
@@ -157,6 +157,6 @@ codex plugin add product-dev@ac0033-skills
 
 ## 参考与许可
 
-- **完整流程**见[入口技能](plugin/skills/product-dev/SKILL.md)：各阶段的目标、工具、过关证据都在它的步骤表里；通用的流程细则（开工、审查分档、复审顺序、收工、巡检等）在工程套件的[流程文档](plugin/skills/engineering-kit/references/process.md)。
+- **完整流程**见[入口技能](plugin/skills/product-dev/SKILL.md)：采用 L1 / L2 / L3 三档路线（默认 `lite` 轻量高速）；通用轻量细则在工程套件的[流程文档](plugin/skills/engineering-kit/references/process.md)，强合规审计（`strict` 模式）细则在 [strict-process.md](plugin/skills/engineering-kit/references/strict-process.md) 与 [strict-review.md](plugin/skills/product-dev/references/strict-review.md)。
 - **组件与版本**见[组件清单](COMPONENTS.md)。可用工具随宿主而异，[入口技能](plugin/skills/product-dev/SKILL.md)的“工具缺失与宿主差异”一节说明了按路径读取内部技能和派发子代理的替代方式。
 - **测试与许可**见[测试与行为用例](evals/cases.md)、[MIT](LICENSE)和[第三方声明](plugin/THIRD_PARTY_NOTICES.md)。

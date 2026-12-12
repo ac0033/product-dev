@@ -83,6 +83,7 @@ function exportHasComment(lines, i) {
 export function checkComments({ root, files, config, exempt = {}, stats = {} }) {
   const problems = [];
   Object.assign(stats, { checked: 0, exempt: 0 });
+  if (config.commentMode === 'off') return problems;
   for (const file of files) {
     if (exempt[file]) {
       stats.exempt++;

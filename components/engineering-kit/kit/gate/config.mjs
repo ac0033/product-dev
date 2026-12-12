@@ -12,11 +12,14 @@
 
 /** 闸门使用的扁平字段名（与旧版 engineering.config.json 相同）。 */
 export const FLAT_KEYS = [
-  'base', 'sourceGlobs', 'testGlobs', 'reviewIgnore', 'commentMode', 'testCommand', 'testEnv',
+  'mode', 'base', 'sourceGlobs', 'testGlobs', 'reviewIgnore', 'commentMode', 'testCommand', 'testEnv',
   'reviewers', 'reviewMinChars', 'reviewSections', 'reviewKeyword', 'lockMaxAgeMinutes', 'reviewFlow', 'testGroups', 'maxReviewRounds', 'requiredChecks',
   'roundClosure', 'riskRegister', 'externalExecutors', 'externalExclude', 'fullTests', 'ciRunner', 'ciFallback', 'ciOs', 'session', 'parallel',
   'testLayers', 'testReports', 'protectBase',
 ];
+
+/** 工程套件运行模式：lite（轻量高速，默认新装模板）或 strict（强合规审计，兼容未写 mode 的老项目配置）。 */
+export const GATE_MODES = ['lite', 'strict'];
 
 /**
  * 扁平字段的缺省值。reviewIgnore 只放真正的纯说明文件（docs 下的 Markdown、根目录的 README 与 CHANGELOG）：
@@ -25,6 +28,7 @@ export const FLAT_KEYS = [
  * requiredChecks 为空表示 PR 上报告的每一项 CI 检查都是必需检查。externalExecutors 为空表示不允许外部复审（external-review.mjs）。
  */
 export const DEFAULTS = {
+  mode: 'strict',
   base: 'auto',
   sourceGlobs: [],
   testGlobs: [],
@@ -59,9 +63,9 @@ export const DEFAULTS = {
 /** 复审流程的合法取值：pre-push（推送前复审，推送核对只要求代码复审）或 pr（对 PR 最终提交做代码复审与一致性审：复审可以与 CI 并行开始；CI 全部通过后才登记、合并，经 merge.mjs 合并）。 */
 export const REVIEW_FLOWS = ['pre-push', 'pr'];
 
-/** 从生效配置返回是否禁止直推基准分支。未指定时沿用复审流程的默认策略，已展开的配置无需再校验。 */
+/** 从生效配置返回是否禁止直推基准分支。未指定时，lite 模式与 pr 流程默认保护基准分支。 */
 export function baseProtected(config) {
-  return config.protectBase ?? (config.reviewFlow === 'pr');
+  return config.protectBase ?? (config.mode === 'lite' || config.reviewFlow === 'pr');
 }
 
 /**
@@ -141,7 +145,7 @@ export function normalizeConfig(raw) {
 }
 
 /** 注释检查模式的合法取值。 */
-export const COMMENT_MODES = ['header', 'header+exports'];
+export const COMMENT_MODES = ['off', 'header', 'header+exports'];
 
 /**
  * 校验其余字段的类型（新旧两种结构展开后共用）：写错的类型会让某项检查静默失效（如 reviewMinChars 写成字符串，最少字数检查就不执行），
@@ -150,6 +154,7 @@ export const COMMENT_MODES = ['header', 'header+exports'];
 function checkTypes(eff) {
   const at = (k) => `engineering.config.json 的 ${k}`;
   const nonEmpty = (v) => typeof v === 'string' && v.trim() !== '';
+  if (!GATE_MODES.includes(eff.mode)) throw new Error(`${at('modules.gate.mode')} 只能是 ${GATE_MODES.join(' 或 ')}（当前 ${JSON.stringify(eff.mode)}）`);
   if (!nonEmpty(eff.base)) throw new Error(`${at('modules.gate.base')} 必须是非空字符串（当前 ${JSON.stringify(eff.base)}）`);
   if (eff.protectBase !== null && typeof eff.protectBase !== 'boolean') throw new Error('engineering.config.json 的 modules.gate.protectBase 必须是布尔值，或不写以沿用复审流程的默认值');
   if (!nonEmpty(eff.testCommand)) throw new Error(`${at('modules.gate.testCommand')} 必须是非空字符串（当前 ${JSON.stringify(eff.testCommand)}）`);
@@ -283,6 +288,7 @@ function expand(raw) {
   const lay = { ...LAYOUT_DEFAULTS, ...layout };
   const hyg = { ...HYGIENE_DEFAULTS, ...hygiene };
   return {
+    mode: pick(gate, 'mode', 'modules.gate'),
     base: pick(gate, 'base', 'modules.gate'),
     testCommand: pick(gate, 'testCommand', 'modules.gate'),
     testEnv: pick(gate, 'testEnv', 'modules.gate'),
@@ -325,6 +331,7 @@ export function toProfile(flat, { keepZeroMinChars = false } = {}) {
   const f = normalizeConfig(flat);
   const { sourceGlobs, testGlobs, stages, topLevelAllowed } = { ...f.layout, sourceGlobs: f.sourceGlobs, testGlobs: f.testGlobs };
   const gate = { base: f.base, testCommand: f.testCommand, testEnv: f.testEnv, lockMaxAgeMinutes: f.lockMaxAgeMinutes, reviewFlow: f.reviewFlow, fullTests: f.fullTests };
+  if (f.mode !== DEFAULTS.mode) gate.mode = f.mode;
   if (f.ciRunner !== null) gate.ciRunner = f.ciRunner;
   if (f.protectBase !== null) gate.protectBase = f.protectBase;
   if (f.ciFallback !== null) gate.ciFallback = f.ciFallback;
@@ -366,6 +373,7 @@ export function toFlat(profile) {
   const out = {};
   for (const k of FLAT_KEYS) out[k] = eff[k];
   if (eff.protectBase === null) delete out.protectBase;
+  if (!Object.hasOwn(profile?.modules?.gate ?? {}, 'mode') && eff.mode === DEFAULTS.mode) delete out.mode;
   // 回滚时保留显式配置，未启用收口的旧项目维持原有扁平字段。
   for (const key of ['roundClosure', 'riskRegister']) {
     if (!Object.hasOwn(profile?.modules?.review ?? {}, key) && eff[key] === DEFAULTS[key]) delete out[key];
