@@ -2,7 +2,7 @@
   "schema_version": 2,
   "diagram_type": "workflow",
   "meta": {
-    "title": "新项目：设计段",
+    "title": "L3 新产品与高危设计：先定需求与方案，再装底座",
     "output": "new-project.html",
     "locale": "zh-CN",
     "quality_profile": "showcase",
@@ -19,23 +19,20 @@
     },
     {
       "id": "arch",
-      "label": "架构"
+      "label": "方案"
     },
     {
-      "id": "handoff",
-      "label": "交接"
+      "id": "base",
+      "label": "底座与交付"
     }
   ],
   "mainPath": [
     "restore",
-    "kit",
     "prd",
     "ui",
-    "walk",
     "design",
-    "review",
-    "gate",
-    "plan"
+    "kit",
+    "delivery"
   ],
   "nodes": [
     {
@@ -46,115 +43,105 @@
       "label": "恢复现场"
     },
     {
-      "id": "kit",
+      "id": "prd",
       "lane": "req",
       "col": 1,
       "type": "backend",
-      "label": "装工程底座"
-    },
-    {
-      "id": "prd",
-      "lane": "req",
-      "col": 2,
-      "type": "backend",
-      "label": "需求 PRD"
+      "label": "需求 PRD",
+      "sublabel": "用户确认核心需求与验收标准"
     },
     {
       "id": "ui",
       "lane": "proto",
       "col": 2,
       "type": "frontend",
-      "label": "原型与 UI"
-    },
-    {
-      "id": "walk",
-      "lane": "proto",
-      "col": 3,
-      "type": "frontend",
-      "label": "实际走查"
+      "label": "原型与走查（按需）",
+      "sublabel": "有界面的产品默认做；CLI、后端、快速 MVP 可跳过"
     },
     {
       "id": "design",
       "lane": "arch",
       "col": 3,
       "type": "backend",
-      "label": "架构设计"
+      "label": "架构与开发方案",
+      "sublabel": "技术栈、实施顺序、验证策略，合并确认一次"
     },
     {
-      "id": "review",
-      "lane": "handoff",
-      "col": 3,
-      "type": "security",
-      "label": "综合评审"
-    },
-    {
-      "id": "gate",
-      "lane": "handoff",
+      "id": "kit",
+      "lane": "base",
       "col": 4,
       "type": "backend",
-      "label": "配置闸门"
+      "label": "装工程底座与配闸门",
+      "sublabel": "默认 lite；只做设计则到上一步为止"
     },
     {
-      "id": "plan",
-      "lane": "handoff",
-      "col": 5,
+      "id": "existing",
+      "lane": "arch",
+      "col": 4,
       "type": "external",
-      "label": "开发方案确认"
+      "label": "已有项目的高危变更",
+      "sublabel": "不装底座，沿用项目自有入口"
+    },
+    {
+      "id": "delivery",
+      "lane": "base",
+      "col": 5,
+      "type": "security",
+      "label": "交付段",
+      "sublabel": "含安全清单"
     }
   ],
   "edges": [
     {
       "from": "restore",
-      "to": "kit"
-    },
-    {
-      "from": "kit",
       "to": "prd"
     },
     {
       "from": "prd",
       "to": "ui",
-      "label": "用户确认",
+      "label": "有界面",
       "route": "drop",
       "fromSide": "bottom",
       "toSide": "top"
     },
     {
       "from": "ui",
-      "to": "walk"
-    },
-    {
-      "from": "walk",
       "to": "prd",
       "label": "缺需求",
       "variant": "dashed",
       "role": "return"
     },
     {
-      "from": "walk",
+      "from": "ui",
       "to": "design",
-      "label": "体验基线",
+      "label": "走查通过"
+    },
+    {
+      "from": "design",
+      "to": "kit",
+      "label": "新项目：用户确认",
       "route": "drop",
       "fromSide": "bottom",
       "toSide": "top"
     },
     {
       "from": "design",
-      "to": "review",
+      "to": "existing",
+      "label": "已有项目",
+      "variant": "dashed"
+    },
+    {
+      "from": "kit",
+      "to": "delivery",
+      "variant": "emphasis"
+    },
+    {
+      "from": "existing",
+      "to": "delivery",
+      "variant": "dashed",
       "route": "drop",
       "fromSide": "bottom",
       "toSide": "top"
-    },
-    {
-      "from": "review",
-      "to": "gate",
-      "label": "就绪"
-    },
-    {
-      "from": "gate",
-      "to": "plan",
-      "label": "汇总方案",
-      "variant": "emphasis"
     }
   ]
 }
