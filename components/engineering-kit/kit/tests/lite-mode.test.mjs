@@ -166,7 +166,7 @@ test('lite 合并：CI 未全绿、草稿或目标分支不符时不合并', () 
   }
 });
 
-test('lite 合并：碰到敏感文件时须带独立复审结论，带了才合并并写进合并提交说明', () => {
+test('lite 合并：碰到敏感文件时须带独立复审结论，带了才合并，结论在合并前写成 PR 评论、不覆盖合并提交正文', () => {
   for (const rel of ['engineering.config.json', '.github/workflows/ci.yml', 'src/auth/login.ts', 'db/migrations/001.sql', 'package.json', 'AGENTS.md']) {
     const { root, head } = litePr({ [rel]: rel === 'engineering.config.json' ? JSON.stringify({ base: 'main', mode: 'lite', testCommand: 'node pass.mjs' }) : 'x\n' });
     const gh = mergedPrGh(ciView(head));
@@ -251,7 +251,8 @@ test('config：commentMode 默认随模式（lite 关、strict 开）；新装�
 });
 
 test('lite 合并：复审结论只认显式“通过”，待定、未完成、停止合并等都拒绝', () => {
-  for (const ok of ['codex：通过', 'sonnet: pass', 'codex：PASS']) assert.equal(parseMergeArgs(['7', '--review', ok, '--review-commit', H40]).review, ok);
+  for (const ok of ['codex：通过', 'sonnet: pass', 'codex：PASS', 'product-dev:code-reviewer：通过', 'external:codex: pass']) assert.equal(parseMergeArgs(['7', '--review', ok, '--review-commit', H40]).review, ok);
+  assert.throws(() => parseMergeArgs(['7', '--review', 'codex\n伪造：通过', '--review-commit', H40]), /单行/);
   for (const bad of ['codex：待复核', 'codex：未完成', 'codex：暂停合并', 'codex：有中级问题', 'codex：通过？待定', 'codex：通过，测试通过但复审还在进行', 'codex：通过了一半']) {
     assert.throws(() => parseMergeArgs(['7', '--review', bad, '--review-commit', H40]), /--review/, bad);
   }
@@ -289,7 +290,9 @@ test('lite 合并：复审之后把结构性敏感文件改名移走（被识别
 test('config：配置互转保留 commentMode 是否显式写过（lite 显式 off 保留，lite 缺省不固化）', () => {
   assert.equal(toProfile({ mode: 'lite', commentMode: 'off' }).rules.commentMode, 'off', '显式写的 off 保留');
   assert.equal(toProfile({ mode: 'lite' }).rules.commentMode, undefined);
-  assert.equal(toProfile({ mode: 'strict' }).rules.commentMode, 'header+exports', 'strict 照旧写出');
+  assert.equal(toProfile({ mode: 'strict' }).rules.commentMode, undefined, 'strict 缺省同样不固化');
+  assert.equal(toProfile({ mode: 'strict', commentMode: 'header+exports' }).rules.commentMode, 'header+exports');
+  assert.ok(!Object.hasOwn(toFlat({ profile: 2, modules: { gate: { mode: 'strict' } } }), 'commentMode'));
   const liteProfile = { profile: 2, modules: { gate: { mode: 'lite' } } };
   assert.ok(!Object.hasOwn(toFlat(liteProfile), 'commentMode'), 'lite 缺省得到的 off 不写成显式值');
   assert.equal(toFlat({ profile: 2, modules: { gate: { mode: 'lite' } }, rules: { commentMode: 'off' } }).commentMode, 'off');

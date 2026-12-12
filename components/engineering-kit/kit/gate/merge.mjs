@@ -88,7 +88,10 @@ export function liteReviewNeed(root, config, head) {
  * 待定、未完成、不通过，或在“通过”后面再加说明的一律拒绝（说明写在复审报告里，不写进状态）。不合格时抛错。
  */
 export function checkReview(text) {
-  const m = /^([^：:]+)[：:]\s*(\S[\s\S]*)$/.exec(String(text ?? '').trim());
+  const raw = String(text ?? '').trim();
+  if (/[\r\n]/.test(raw)) throw new Error('--review 须是单行：复审者和状态写在一行里');
+  // 状态从末尾取：复审者名可带命名空间冒号（如 product-dev:code-reviewer、external:codex）
+  const m = /^(.*\S)\s*[：:]\s*([^：:]+)$/.exec(raw);
   if (!m || !m[1].trim()) throw new Error('--review 须写成 "<复审者>：通过"，例如 --review "codex：通过"');
   const verdict = m[2].trim();
   if (!/^(通过|pass)$/i.test(verdict)) throw new Error(`--review 的状态只能是“通过”（当前“${verdict}”）：复审未通过或未完成的，修完高、中级问题并重新复审后再合并；说明写在复审报告里`);
@@ -483,6 +486,11 @@ function mergeQueued(opts, config, notes) {
   };
   try {
     let tips = fetchTips();
+    // lite 带复审时，更新远端之前先核对复审结论能否绑定当前 PR 头：已经过期的不去改写分支、触发 CI（锁内合并时还会再核一次）
+    if (config.mode === 'lite' && opts.review !== undefined) {
+      const bound = bindReview(root, config, opts.reviewCommit, tips.head);
+      if (bound.problem) throw new Error(bound.problem + '（排队更新之前核对）');
+    }
     for (let round = 1; round <= 3; round++) {
       if (tips.behind) {
         const st = readPr(root, pr, gh);

@@ -80,7 +80,7 @@ description: 产品开发的唯一入口。用户提出产品或开发相关的�
 |---|---|---|---|---|
 | 任务拆解（较复杂时） | 拆成可独立验证的纵向切片 | 2–3 个文件的小功能可直接在方案里列步骤跳过单写计划；复杂功能按 [planning.md](references/planning.md) 拆片 | [planning.md](references/planning.md)（需要模板时用 `docs/_templates/plan.md`） | 清晰的切片顺序与验收条件 |
 | 逐片 TDD 开发 | 先写失败测试、再最小实现、测试转绿后提交 | Red-Green-Refactor；只动任务范围内文件；**独立测试设计子代理仅高危契约可选**（见 [build.md](references/build.md) 第 4 节） | 按 [build.md](references/build.md) 逐片开发；开发中只跑本片相关快测（见 [process.md](references/process.md)“测试的四个阶段”） | 每片有对应测试并通过，提交记录清晰 |
-| 自查与测试/CI | 清零作者侧问题，确认测试与检查全部通过 | 开发期草稿分支可自由推送（`strict` 的 `pre-push` 流程例外：推送前须先完成下一步的独立复审并登记，顺序见套件 strict-process.md 第 4 节）；不靠跳过测试或改阈值变绿（R4）；**取消默认手工变异检查** | 按 [self-review.md](references/self-review.md) 快速自查；运行 `node scripts/engineering/gate/gate.mjs`（`fullTests: "ci"` 时以 PR 的 CI 全量结果为准）；`git push`、`gh pr create` | 自查清零；闸门或 CI 检查全部通过 |
+| 自查与测试/CI | 清零作者侧问题，确认测试与检查全部通过 | 开发期草稿分支可自由推送（`strict` 的 `pre-push` 流程例外：推送前须先完成下一步的独立复审并登记，顺序见套件 strict-process.md 第 4 节）；不靠跳过测试或改阈值变绿（R4）；**取消默认手工变异检查**（`strict` 项目——含未写 `mode` 的老项目——首次候选仍按 [strict-review.md](references/strict-review.md) 第 3 节附变异证据） | 按 [self-review.md](references/self-review.md) 快速自查；运行 `node scripts/engineering/gate/gate.mjs`（`fullTests: "ci"` 时以 PR 的 CI 全量结果为准）；`git push`、`gh pr create` | 自查清零；闸门或 CI 检查全部通过 |
 | 独立复审 | 由独立上下文审 diff，合并前清零高、中级问题 | `lite` 默认做 **1 次轻量独立复审**（契约合规 + 代码质量，L3 加安全清单），直接审 diff 输出简洁清单，**免 JSON 登记与本地锁**；未改文档免一致性审。`strict` 模式按 [strict-review.md](references/strict-review.md) 走 `ek-review/1` 登记 | 派发 `product-dev:code-reviewer`（[定义](../../agents/code-reviewer.md)）或 `general-purpose`，按生效模式分流：`lite` 按 [review.md](references/review.md) 第 2 节轻量任务书；`strict`（含未写 `mode` 的老项目）按 [strict-review.md](references/strict-review.md) 第 2 节任务书派发，交回 `ek-review/1` 数据后用 `node scripts/engineering/gate/review.mjs` 登记 | 复审结论通过（无未修的高、中级问题）；低级项记入后续清单 |
 | 合并与收工 | 经约定入口合并，删分支与临时文件，按需沉淀经验 | 禁止直推主干，不绕过失败检查（R7、R8、R10）；有价值的排错经验可精简记入 `docs/solutions/`（模板 `docs/_templates/solution.md`） | `node scripts/engineering/gate/merge.mjs <PR>`（`lite` 核对 CI 全绿即合并，碰到敏感文件或超过规模阈值时加 `--review "<复审者>：通过" --review-commit <被审提交完整提交号>`；`strict` 的 `pr` 流程另核对复审登记；`strict` 的 `pre-push` 流程按项目约定入口）；不直接 `gh pr merge`；收工见套件 [process.md](../engineering-kit/references/process.md) 第 7 节 | 合并完成、分支已删、四段汇报已发 |
 | 验收与发布（获授权时） | 预发验证、用户验收与灰度上线各留证据 | 未要求发布时做到合并收工即止；生产发布与回滚必须单独授权（R2、R5） | 见套件 [process.md](../engineering-kit/references/process.md) 第 5 节（模板 `docs/_templates/acceptance-pack.md`） | 验收与发布记录 |
@@ -108,7 +108,7 @@ description: 产品开发的唯一入口。用户提出产品或开发相关的�
 
 ## 7. 装或升级工程套件
 
-加载 `product-dev:engineering-kit`（[SKILL.md](../engineering-kit/SKILL.md)），按其第 1、2 节执行安装、漂移检查或升级（`<kit>` 为 `<插件根>/skills/engineering-kit/kit`）。回滚（第 3 节）和发布（第 4 节）需在套件源仓库检出里执行（`<kit>` 为源仓库的 `components/engineering-kit/kit`）。漂移检查与 `--dry-run` 只读可直接跑；实际安装、升级、回滚须先获用户批准（R2）。切换模式只需修改项目 `engineering.config.json` 中的 `modules.gate.mode`（`"lite"` ⇄ `"strict"`）。
+加载 `product-dev:engineering-kit`（[SKILL.md](../engineering-kit/SKILL.md)），按其第 1、2 节执行安装、漂移检查或升级（`<kit>` 为 `<插件根>/skills/engineering-kit/kit`）。回滚（第 3 节）和发布（第 4 节）需在套件源仓库检出里执行（`<kit>` 为源仓库的 `components/engineering-kit/kit`）。漂移检查与 `--dry-run` 只读可直接跑；实际安装、升级、回滚须先获用户批准（R2）。切换模式改项目 `engineering.config.json` 中的 `modules.gate.mode`（`"lite"` ⇄ `"strict"`）；注释检查未显式写时随模式变化，`fullTests` 为 `ci` 的项目切到 `strict` 时同时把 `reviewFlow` 改为 `"pr"`（见“约定”的双运行模式）。
 
 ## 用户授权“按推荐执行”后怎么推进
 
