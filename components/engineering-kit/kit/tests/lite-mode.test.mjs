@@ -1,6 +1,8 @@
 // 轻量模式（mode=lite）与严格模式（mode=strict）双模式行为测试。
 // 业务含义：lite 模式保证开发期功能分支自由推送、关闭编辑钩子和导出注释干扰、同时继续硬保护主干分支；
 // 老项目未写 mode 时保持 strict 兼容，改回 mode=strict 可一键回退。
+// 合并口径：lite 与 strict 共用唯一合并入口 merge.mjs——lite 免 JSON 复审登记，但照样核对最终提交 CI 全绿；
+// 改动碰到敏感文件或超过规模阈值时，须带一句独立复审结论（--review）才合并，防止高风险改动被自行定成 L1 免审。
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -11,6 +13,8 @@ import { fileURLToPath } from 'node:url';
 import { baseProtected, normalizeConfig, toFlat, toProfile } from '../gate/config.mjs';
 import { checkComments } from '../gate/check-comments.mjs';
 import { verify, verifyPush } from '../gate/verify.mjs';
+import { mergePr, parseMergeArgs } from '../gate/merge.mjs';
+import { ciView, commitAll, featureRepo, greenCheck, mergedPrGh, write } from './helpers.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOOK_PRE_BASH = path.join(HERE, '..', 'hooks', 'pre-bash.mjs');
@@ -86,27 +90,110 @@ test('verify 与 pre-push：lite 模式放行功能分支自由推送，但依�
   }
 });
 
-test('hooks：lite 模式放行 post-edit 与 gh pr merge，仍拦截 --no-verify 绕过钩子', () => {
+test('hooks：lite 模式放行 post-edit，但直接合并一律拒绝（含跨仓库、--admin、gh api），仍拦截 --no-verify', () => {
   const { dir } = makeLiteRepo('lite');
+  const strict = makeLiteRepo('strict');
+  const bash = (command) => spawnSync(process.execPath, [HOOK_PRE_BASH], {
+    input: JSON.stringify({ cwd: dir, tool_name: 'Bash', tool_input: { command } }),
+    encoding: 'utf8',
+  });
   try {
     const editRes = spawnSync(process.execPath, [HOOK_POST_EDIT], {
       input: JSON.stringify({ cwd: dir, tool_input: { file_path: path.join(dir, 'src/a.mjs') } }),
       encoding: 'utf8',
     });
     assert.equal(editRes.status, 0);
+    for (const command of [
+      'gh pr merge 12 --squash',
+      'gh pr merge 5 -R ac0033/product-dev --admin',
+      `cd "${strict.dir}" && gh pr merge 5`,
+      'gh api -X PUT repos/o/r/pulls/5/merge',
+    ]) {
+      const res = bash(command);
+      assert.equal(res.status, 2, `lite 会话里应拒绝：${command}`);
+      assert.match(res.stderr, /merge\.mjs/);
+    }
+    assert.equal(bash('git push --no-verify').status, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(strict.dir, { recursive: true, force: true });
+  }
+});
 
-    const mergeRes = spawnSync(process.execPath, [HOOK_PRE_BASH], {
-      input: JSON.stringify({ cwd: dir, tool_name: 'Bash', tool_input: { command: 'gh pr merge 12 --squash' } }),
-      encoding: 'utf8',
-    });
-    assert.equal(mergeRes.status, 0);
-
-    const bypassRes = spawnSync(process.execPath, [HOOK_PRE_BASH], {
-      input: JSON.stringify({ cwd: dir, tool_name: 'Bash', tool_input: { command: 'git push --no-verify' } }),
-      encoding: 'utf8',
-    });
-    assert.equal(bypassRes.status, 2);
+test('verify：基准分支解析不了时，lite 不按工作区的值放行（先核对判定策略）', () => {
+  const { dir } = makeLiteRepo('lite', { base: 'no-such-branch' });
+  try {
+    assert.throws(() => verify({ root: dir }), /判定策略/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('config：lite 的合并入口核对 CI，fullTests 为 ci 时不必改成 pr 流程', () => {
+  const ci = { fullTests: 'ci', ciRunner: 'github-hosted', requiredChecks: ['test'] };
+  assert.equal(normalizeConfig({ profile: 2, modules: { gate: { mode: 'lite', ...ci } } }).fullTests, 'ci');
+  assert.throws(() => normalizeConfig({ profile: 2, modules: { gate: { mode: 'strict', ...ci } } }), /pr 流程/);
+});
+
+/** lite 模式的 PR 仓库：功能分支在 main 上加 files 里的改动并提交，返回仓库与最终提交。 */
+function litePr(files) {
+  const root = featureRepo({ mode: 'lite' });
+  for (const [rel, text] of Object.entries(files)) write(root, rel, text);
+  commitAll(root, 'lite 改动');
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
+  return { root, head };
+}
+const mergeCall = (gh) => gh.calls.find((a) => a[0] === 'pr' && a[1] === 'merge');
+
+test('lite 合并：小改动 CI 全绿即合并，不要求复审登记，仍绑定最终提交', () => {
+  const { root, head } = litePr({ 'src/feature.ts': 'export const feature = 1;\n' });
+  const gh = mergedPrGh(ciView(head));
+  const res = mergePr({ root, pr: '7', gh });
+  assert.equal(res.ok, true, res.problems.join('\n'));
+  const call = mergeCall(gh);
+  assert.ok(call.includes('--match-head-commit') && call.includes(head));
+});
+
+test('lite 合并：CI 未全绿、草稿或目标分支不符时不合并', () => {
+  const { root, head } = litePr({ 'src/feature.ts': 'export const feature = 1;\n' });
+  const red = { ...greenCheck, conclusion: 'FAILURE' };
+  for (const view of [ciView(head, [red]), ciView(head, []), ciView(head, [greenCheck], { isDraft: true }), ciView(head, [greenCheck], { baseRefName: 'dev' })]) {
+    const gh = mergedPrGh(view);
+    const res = mergePr({ root, pr: '7', gh });
+    assert.equal(res.ok, false);
+    assert.equal(mergeCall(gh), undefined, '不应发出合并请求');
+  }
+});
+
+test('lite 合并：碰到敏感文件时须带独立复审结论，带了才合并并写进合并提交说明', () => {
+  for (const rel of ['engineering.config.json', '.github/workflows/ci.yml', 'src/auth/login.ts', 'db/migrations/001.sql', 'package.json', 'AGENTS.md']) {
+    const { root, head } = litePr({ [rel]: rel === 'engineering.config.json' ? JSON.stringify({ base: 'main', mode: 'lite', testCommand: 'node pass.mjs' }) : 'x\n' });
+    const gh = mergedPrGh(ciView(head));
+    const res = mergePr({ root, pr: '7', gh });
+    assert.equal(res.ok, false, `${rel} 应要求复审`);
+    assert.ok(res.problems.some((p) => p.includes('--review') && p.includes(rel)), res.problems.join('\n'));
+    assert.equal(mergeCall(gh), undefined);
+    const gh2 = mergedPrGh(ciView(head));
+    const ok = mergePr({ root, pr: '7', gh: gh2, review: 'codex：无高中级问题' });
+    assert.equal(ok.ok, true, ok.problems.join('\n'));
+    const call = mergeCall(gh2);
+    assert.match(call[call.indexOf('--body') + 1], /独立复审：codex：无高中级问题/);
+  }
+});
+
+test('lite 合并：改动文件数或行数超过阈值时须带独立复审结论；纯文档不计', () => {
+  const many = Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`src/m${i}.ts`, 'export const v = 1;\n']));
+  const big = { 'src/big.ts': 'export const v = 1;\n'.repeat(301) };
+  const docs = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`docs/d${i}.md`, '说明\n'.repeat(50)]));
+  for (const [files, need] of [[many, true], [big, true], [docs, false]]) {
+    const { root, head } = litePr(files);
+    const res = mergePr({ root, pr: '7', gh: mergedPrGh(ciView(head)) });
+    assert.equal(res.ok, !need, res.problems.join('\n'));
+  }
+});
+
+test('lite 合并：--review 参数解析，空结论报错', () => {
+  assert.equal(parseMergeArgs(['7', '--review', 'sonnet：通过']).review, 'sonnet：通过');
+  assert.throws(() => parseMergeArgs(['7', '--review', ' ']), /--review/);
+  assert.equal(parseMergeArgs(['7']).review, undefined);
 });

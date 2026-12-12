@@ -76,6 +76,7 @@ export function verify({ root, config = loadConfig(root) }) {
 
 /** verify 的核对本身（配置由调用方读取）。 */
 function verifyWith(root, config) {
+  assertPolicy(config); // mode 也是判定策略：取不到基准提交上的值时不按工作区写的 lite 放行
   if (config.mode === 'lite') {
     return { ok: true, problems: [], note: '轻量模式（mode=lite）：开发期功能分支允许自由推送，请在合并前确保测试与复审通过' };
   }

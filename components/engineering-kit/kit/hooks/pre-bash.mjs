@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isMain, loadConfig, repoRoot } from '../gate/lib.mjs';
+import { isMain } from '../gate/lib.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const VERIFY = path.join(here, '..', 'gate', 'verify.mjs');
@@ -735,15 +735,6 @@ function legacyClassify(command, depth = 0) {
 }
 // ---------------------------- 旧判定结束 ----------------------------
 
-/** 目标目录是否启用了轻量模式（mode=lite）；读不到配置时按 strict 处理，不静默放宽。 */
-function isLiteMode(cwd) {
-  try {
-    return loadConfig(repoRoot(cwd)).mode === 'lite';
-  } catch {
-    return false;
-  }
-}
-
 function main() {
   let input;
   try {
@@ -754,11 +745,10 @@ function main() {
   const command = String(input?.tool_input?.command ?? '');
   const kind = classify(command);
   if (kind === 'merge') {
-    const session = input.cwd || process.cwd();
-    if (isLiteMode(session)) process.exit(0);
     console.error(
       '拒绝：不得直接合并 PR。请用合并入口：node scripts/engineering/gate/merge.mjs <PR>' +
-        '（核对 CI 在最终提交上全部通过、代码复审与一致性审记录后才合并；需 modules.gate.reviewFlow 为 pr，未启用的项目按项目约定的入口合并）。',
+        '（核对 CI 在最终提交上全部通过后才合并：strict 的 pr 流程另核对代码复审与一致性审记录；lite 模式免登记，改动碰到敏感文件或超过规模阈值时带 --review "<复审者>：<结论>"；' +
+        'strict 的 pre-push 流程按项目约定的入口合并）。lite 与 strict 都不放行直接合并，按会话目录判断模式会让宽松配置穿透到别的仓库。',
     );
     process.exit(2);
   }

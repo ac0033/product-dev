@@ -170,7 +170,7 @@ function checkTypes(eff) {
 }
 
 /**
- * 校验执行位置：fullTests、ciRunner 的取值；fullTests 为 ci 时须是 pr 流程（只有 pr 流程的合并入口核对 CI 在最终提交上全部通过，
+ * 校验执行位置：fullTests、ciRunner 的取值；fullTests 为 ci 时须是 pr 流程或 lite 模式（只有这两者的合并入口核对 CI 在最终提交上全部通过，
  * pre-push 流程不核对 CI，配成 ci 等于全量测试没有强制执行点），且 ciRunner 已声明为 github-hosted 或 self-hosted。不满足时报错，不静默降级。
  */
 function checkExecution(eff) {
@@ -192,7 +192,7 @@ function checkExecution(eff) {
   if (eff.session !== null && !SESSIONS.includes(eff.session)) throw new Error(`${env}.session 只能是 ${SESSIONS.join(' 或 ')}，或不写（当前 ${JSON.stringify(eff.session)}）`);
   if (eff.parallel !== null && !PARALLEL_MODES.includes(eff.parallel)) throw new Error(`${env}.parallel 只能是 ${PARALLEL_MODES.join(' 或 ')}，或不写（当前 ${JSON.stringify(eff.parallel)}）`);
   if (eff.fullTests === 'ci') {
-    if (eff.reviewFlow !== 'pr') throw new Error(`${where}.fullTests 为 ci 须搭配 pr 流程（reviewFlow: "pr"）：只有 pr 流程的合并入口核对 CI 全部通过，pre-push 流程不核对 CI`);
+    if (eff.reviewFlow !== 'pr' && eff.mode !== 'lite') throw new Error(`${where}.fullTests 为 ci 须搭配 pr 流程（reviewFlow: "pr"）或 lite 模式：只有这两者的合并入口核对 CI 全部通过，strict 的 pre-push 流程不核对 CI`);
     if (eff.ciRunner !== 'github-hosted' && eff.ciRunner !== 'self-hosted') {
       throw new Error(`${where}.fullTests 为 ci 须声明 ciRunner 为 github-hosted 或 self-hosted（当前 ${JSON.stringify(eff.ciRunner)}）`);
     }

@@ -12,11 +12,14 @@
 // 合并命令返回后核对状态、最终提交与目标分支。确认本次合并退出 0；命令成功且同一提交和目标分支仍为 OPEN 时退出 2（已受理、待合并，请保留分支）；失败或无法确认退出 1。
 // --wait-ci 在 PR 锁外等 CI；--update 核对抓取的仓库和目标分支、绑定预期头更新，按每轮抓取的主干策略等 CI，
 // 队列只显示已识别的 GitHub 仓库名，地址无法解析时记录未核验的原因。队列最多三轮；最终在 PR 锁内复核队列已确认的目标分支与提交。
-// 用法：node scripts/engineering/gate/merge.mjs <PR> [--method squash|merge|rebase] [--wait-ci[=分钟]] [--update]
+// lite 模式（modules.gate.mode 为 lite）同样只经这里合并：CI、打开状态、目标分支与最终提交的核对不变，免双审记录与收口；
+// 改动碰到敏感文件（LITE_REVIEW_GLOBS）或非文档改动超过 LITE_MAX_FILES 个文件、LITE_MAX_LINES 行时，须带 --review "<复审者>：<结论>"，
+// 结论写进合并提交说明；算不出改动范围时按需要复审处理。
+// 用法：node scripts/engineering/gate/merge.mjs <PR> [--method squash|merge|rebase] [--wait-ci[=分钟]] [--update] [--review "<复审者>：<结论>"]
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { checkPrClosure, readLog } from './review.mjs';
-import { assertPolicy, CI_POLL_MS, CI_WAIT_DEFAULT_MINUTES, configAtRev, defaultGh, diffNames, draftHint, forkPoint, git, isIgnoredDoc, isMain, loadConfig, monotonicMs, parseWaitCi, prLogFile, prNumber, prRecordFile, readPr, repoRoot, resolveBase, reuseChain, runGh, sleepMs, splitRemoteRef, waitForCi, withLock, withPrLock } from './lib.mjs';
+import { ALWAYS_IN_SCOPE, assertPolicy, CI_POLL_MS, CI_WAIT_DEFAULT_MINUTES, configAtRev, defaultGh, DEPENDENCY_FILES, diffNames, draftHint, forkPoint, git, isIgnoredDoc, isMain, loadConfig, matchesAny, monotonicMs, parseWaitCi, prLogFile, prNumber, prRecordFile, readPr, repoRoot, resolveBase, reuseChain, runGh, sleepMs, splitRemoteRef, waitForCi, withLock, withPrLock } from './lib.mjs';
 
 /** 允许的合并方式（对应 gh pr merge 的 --squash、--merge、--rebase）。 */
 const METHODS = ['squash', 'merge', 'rebase'];
@@ -29,6 +32,53 @@ const REQUIRED = [
   { kind: 'code', name: '代码复审', accept: ['pass', 'accept'], docsDelta: true },
   { kind: 'consistency', name: '一致性审', accept: ['pass', 'defer', 'accept'], docsDelta: false },
 ];
+
+/**
+ * lite 模式下改了就须独立复审的文件（glob）：闸门与项目配置、CI 与宿主配置、规则文件、认证与权限、数据库迁移、密钥与凭据、
+ * 计费、容器与基础设施、依赖清单。宁可多审：误判只多一次复审，漏判会让高风险改动被自行定成 L1 免审直接合并。
+ */
+export const LITE_REVIEW_GLOBS = [
+  ...ALWAYS_IN_SCOPE, '.github/**', '.claude/**', '**/AGENTS.md', '**/CLAUDE.md',
+  '**/auth/**', '**/*auth*', '**/*permission*', '**/*rbac*', '**/*acl*', '**/*session*',
+  '**/migrations/**', '**/*migration*', '**/*.sql', '**/*secret*', '**/*credential*', '**/.env*',
+  '**/*payment*', '**/*billing*', '**/Dockerfile', '**/docker-compose*', '**/*.tf', ...DEPENDENCY_FILES,
+];
+/** 规则文件即使被配置成文档（reviewIgnore）也按敏感文件算：它们改变 agent 的行为。 */
+const RULE_FILES = ['**/AGENTS.md', '**/CLAUDE.md'];
+/** lite 模式免复审的规模上限：非文档文件数与增删行数（二进制文件不计行数）。 */
+export const LITE_MAX_FILES = 8;
+export const LITE_MAX_LINES = 300;
+
+/**
+ * lite 模式下这次 PR 是否须独立复审。改动范围取基准分支与最终提交的分叉点到最终提交（同 docsOnly，改名按删加计）。
+ * 返回 { reasons }：为空表示可免复审；本地缺提交、基准解析不了或差异算不出时给出原因，按须复审处理（失败不放行）。
+ */
+export function liteReviewNeed(root, config, head) {
+  const need = (why) => ({ reasons: [why] });
+  if (!git(root, ['cat-file', '-e', `${head}^{commit}`]).ok) return need(`本地没有 PR 最终提交 ${String(head).slice(0, 12)}，算不出改动范围（可先 git fetch）`);
+  let base;
+  try {
+    base = resolveBase(root, config.base);
+  } catch (e) {
+    return need(`基准分支解析不了（${e.message}），算不出改动范围`);
+  }
+  const mb = forkPoint(root, base, head);
+  if (!mb) return need(`算不出基准分支 ${base} 与最终提交的共同提交`);
+  const r = git(root, ['diff', '--no-renames', '--numstat', '-z', mb, head]);
+  if (!r.ok) return need('算不出改动差异：' + r.err.trim());
+  const rows = r.out.split('\0').filter(Boolean).map((rec) => {
+    const [add, del, ...rest] = rec.split('\t');
+    return { file: rest.join('\t').replace(/\\/g, '/'), lines: (Number(add) || 0) + (Number(del) || 0) };
+  });
+  const code = rows.filter((x) => !isIgnoredDoc(x.file, config.reviewIgnore, config.riskRegister));
+  const sensitive = rows.filter((x) => matchesAny(x.file, LITE_REVIEW_GLOBS) && (code.includes(x) || matchesAny(x.file, RULE_FILES))).map((x) => x.file);
+  const lines = code.reduce((sum, x) => sum + x.lines, 0);
+  const reasons = [];
+  if (sensitive.length) reasons.push(`碰到敏感文件：${sensitive.slice(0, 5).join('、')}${sensitive.length > 5 ? ` 等 ${sensitive.length} 个` : ''}`);
+  if (code.length > LITE_MAX_FILES) reasons.push(`改了 ${code.length} 个非文档文件（免复审上限 ${LITE_MAX_FILES}）`);
+  if (lines > LITE_MAX_LINES) reasons.push(`非文档改动 ${lines} 行（免复审上限 ${LITE_MAX_LINES}）`);
+  return { reasons };
+}
 
 /** 已验证的沿用链按提交类别计数，写明两端和判据。 */
 function reuseNote(name, from, to, steps) {
@@ -79,20 +129,26 @@ function readPrRecord(root, pr, kind) {
  * expectBaseRef 是队列核对的目标分支，与 expectHead 一起在 PR 锁内复核。请求前的参数、配置或查询异常抛错。请求本身报错时仍重读 PR；重读失败或仍未合并时抛原错误。
  * 请求成功后无法确认状态，或已合并但身份不符时返回 problems；错误退出但已确认本次合并时返回 ok 并在 notes 提示手动清理。
  */
-export function mergePr({ root, pr, method = 'squash', gh = defaultGh, expectHead, baseTip, expectBaseRef }) {
+export function mergePr({ root, pr, method = 'squash', gh = defaultGh, expectHead, baseTip, expectBaseRef, review }) {
   // 排队后 PR 已包含刚抓取的主干，分叉点就是 baseTip；本地工作树的分叉点可能仍停在更新前。
   const config = (baseTip && configAtRev(root, baseTip)) || loadConfig(root);
-  assertPolicy(config); // reviewFlow、reviewIgnore 取基准提交上的配置，取不到时不按工作区的值放行
-  if (config.reviewFlow !== 'pr') {
-    throw new Error('本项目未启用 pr 流程（engineering.config.json 的 modules.gate.reviewFlow 不是 pr），合并入口不可用；按项目约定合并');
-  }
+  assertPolicy(config); // mode、reviewFlow、reviewIgnore 取基准提交上的配置，取不到时不按工作区的值放行
+  assertMergeEntry(config);
   if (!METHODS.includes(method)) throw new Error(`合并方式只能是 ${METHODS.join('、')}（当前 ${method}）`);
   const no = prNumber(pr);
-  return withPrLock(root, no, () => mergeLocked(root, no, gh, baseTip ? { ...config, base: baseTip } : config, method, expectHead, expectBaseRef));
+  return withPrLock(root, no, () => mergeLocked(root, no, gh, baseTip ? { ...config, base: baseTip } : config, method, expectHead, expectBaseRef, review));
+}
+
+/** 合并入口只服务 pr 流程或 lite 模式；strict 的 pre-push 流程按项目约定的入口合并。 */
+function assertMergeEntry(config) {
+  if (config.reviewFlow !== 'pr' && config.mode !== 'lite') {
+    throw new Error('本项目未启用 pr 流程（engineering.config.json 的 modules.gate.reviewFlow 不是 pr，也不是 lite 模式），合并入口不可用；按项目约定合并');
+  }
 }
 
 /** 锁内读取并核对同一 PR 的最新登记，合并仍绑定核对过的提交。 */
-function mergeLocked(root, no, gh, config, method, expectHead, expectBaseRef) {
+function mergeLocked(root, no, gh, config, method, expectHead, expectBaseRef, review) {
+  const lite = config.mode === 'lite';
   const st = readPr(root, no, gh, config.requiredChecks);
   const target = expectBaseRef ?? fetchTarget(root, config).branch;
   if (st.baseRef !== target) {
@@ -108,9 +164,14 @@ function mergeLocked(root, no, gh, config, method, expectHead, expectBaseRef) {
   if (st.state !== 'OPEN') problems.push(`PR #${no} 不是打开状态（${st.state}）`);
   if (st.draft) problems.push(draftHint(no));
   else for (const p of st.ciProblems) problems.push(`${p}（最终提交 ${short(st.head)}）`);
-  const scope = docsOnly(root, config, st.head);
+  const scope = lite ? { docs: false, why: null } : docsOnly(root, config, st.head);
   if (scope.why) notes.push(scope.why);
-  for (const r of scope.docs ? [] : REQUIRED) {
+  if (lite) {
+    const { reasons } = liteReviewNeed(root, config, st.head);
+    if (reasons.length && !review) problems.push(`轻量模式下本次改动须先独立复审，再带 --review "<复审者>：<结论>" 合并：${reasons.join('；')}`);
+    if (review) notes.push(`独立复审：${review}`);
+  }
+  for (const r of lite || scope.docs ? [] : REQUIRED) {
     const rec = readPrRecord(root, no, r.kind);
     const last = history.findLast((e) => e.kind === r.kind);
     if (!rec) problems.push(`缺少${r.name}记录：先运行 review.mjs … --pr ${no} --kind ${r.kind}`);
@@ -130,7 +191,7 @@ function mergeLocked(root, no, gh, config, method, expectHead, expectBaseRef) {
       if (rec.verdict === 'accept') notes.push(`${r.name}结论为不通过，按用户决定接受风险放行（用户决定：${rec.userDecision}）`);
     }
   }
-  if (problems.length && config.roundClosure === 'fix-and-record' && fs.existsSync(prRecordFile(root, no, 'close'))) {
+  if (!lite && problems.length && config.roundClosure === 'fix-and-record' && fs.existsSync(prRecordFile(root, no, 'close'))) {
     const closeRecord = readPrRecord(root, no, 'close');
     const from = closeRecord?.headSha;
     const chain = reuseChain(root, from, st.head, config, { allowDocs: true });
@@ -146,7 +207,8 @@ function mergeLocked(root, no, gh, config, method, expectHead, expectBaseRef) {
   if (problems.length > 0) return { ok: false, problems, notes, head: st.head, ci: st.ci };
   let requestError;
   try {
-    runGh(gh, ['pr', 'merge', no, `--${method}`, '--match-head-commit', st.head, '--delete-branch'], root);
+    const body = lite && review && method !== 'rebase' ? ['--body', `独立复审：${review}`] : [];
+    runGh(gh, ['pr', 'merge', no, `--${method}`, '--match-head-commit', st.head, '--delete-branch', ...body], root);
   } catch (error) {
     requestError = error;
   }
@@ -195,9 +257,14 @@ export function parseMergeArgs(argv) {
   let method = 'squash';
   let update = false;
   let minutes;
+  let review;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--update') update = true;
+    else if (arg === '--review') {
+      review = String(argv[++i] ?? '').trim();
+      if (!review) throw new Error('--review 须写明复审者与结论，例如 --review "codex：无高中级问题"');
+    }
     else if (arg === '--method') {
       method = argv[++i];
       if (!METHODS.includes(method)) throw new Error(`合并方式只能是 ${METHODS.join('、')}（当前 ${method}）`);
@@ -206,7 +273,7 @@ export function parseMergeArgs(argv) {
     } else if (arg.startsWith('-') || pr !== undefined) throw new Error('未知参数：' + arg);
     else pr = arg;
   }
-  return { pr: prNumber(pr), method, waitMinutes: minutes ?? (update ? CI_WAIT_DEFAULT_MINUTES : null), update };
+  return { pr: prNumber(pr), method, waitMinutes: minutes ?? (update ? CI_WAIT_DEFAULT_MINUTES : null), update, review };
 }
 
 /** 将配置的基准分支拆成 fetch 的远端和分支名；远端默认分支通过符号引用解析。 */
@@ -296,7 +363,7 @@ function bindGh(gh, repo) {
 
 /** 持合并队列锁时抓取两个私有引用，避免其他工作树的 fetch 覆盖比较依据；更新和等 CI 均不持 PR 锁。 */
 function mergeQueued(opts, config, notes) {
-  const { root, pr, minutes, method } = opts;
+  const { root, pr, minutes, method, review } = opts;
   const run = (args, failureHint) => {
     const result = opts.git(root, args);
     if (!result.ok) throw new Error(`git ${args[0]} 失败：${failureHint || result.err.trim() || '无法取得结果'}`);
@@ -358,7 +425,7 @@ function mergeQueued(opts, config, notes) {
       const latest = fetchTips();
       requireHead(tips.head, latest.head);
       if (!latest.behind) {
-        const merged = mergePr({ root, pr, method, gh, expectHead: latest.head, baseTip: latest.base, expectBaseRef: branch });
+        const merged = mergePr({ root, pr, method, gh, expectHead: latest.head, baseTip: latest.base, expectBaseRef: branch, review });
         notes.push(...merged.notes);
         return { ...merged, notes };
       }
@@ -376,7 +443,7 @@ function mergeQueued(opts, config, notes) {
 
 /** 按分钟上限排队、更新及等 CI，最终由 PR 锁内的合并入口复核。所有失败返回 problems；Git、gh 与时钟可注入。 */
 export function mergeWithUpdate({ root, pr, method = 'squash', minutes = CI_WAIT_DEFAULT_MINUTES, gh = defaultGh,
-  git: runGit = git, sleep = sleepMs, now = monotonicMs, pollMs = CI_POLL_MS }) {
+  git: runGit = git, sleep = sleepMs, now = monotonicMs, pollMs = CI_POLL_MS, review }) {
   const notes = [];
   try {
     const no = prNumber(pr);
@@ -385,8 +452,8 @@ export function mergeWithUpdate({ root, pr, method = 'squash', minutes = CI_WAIT
     return withLock(root, 'merge-queue', () => {
       const config = loadConfig(root);
       assertPolicy(config);
-      if (config.reviewFlow !== 'pr') throw new Error('本项目未启用 pr 流程，不能排队合并');
-      return mergeQueued({ root, pr: no, method, minutes, gh, git: runGit, sleep, now, pollMs }, config, notes);
+      if (config.reviewFlow !== 'pr' && config.mode !== 'lite') throw new Error('本项目未启用 pr 流程，不能排队合并');
+      return mergeQueued({ root, pr: no, method, minutes, gh, git: runGit, sleep, now, pollMs, review }, config, notes);
     }, 'PR 合并队列锁', { waitMs });
   } catch (e) {
     return { ok: false, problems: [`排队合并失败：${e.message}`], notes, head: null, ci: null };
@@ -395,15 +462,15 @@ export function mergeWithUpdate({ root, pr, method = 'squash', minutes = CI_WAIT
 
 /** 根据命令行选择是否排队或等 CI；单独等待时只在最后复查和执行合并时取 PR 锁。 */
 function runMerge(root, args) {
-  const { pr, method, waitMinutes, update } = args;
-  if (update) return mergeWithUpdate({ root, pr, method, minutes: waitMinutes });
-  if (waitMinutes === null) return mergePr({ root, pr, method });
+  const { pr, method, waitMinutes, update, review } = args;
+  if (update) return mergeWithUpdate({ root, pr, method, minutes: waitMinutes, review });
+  if (waitMinutes === null) return mergePr({ root, pr, method, review });
   const config = loadConfig(root);
   assertPolicy(config);
-  if (config.reviewFlow !== 'pr') throw new Error('本项目未启用 pr 流程，不能等待 PR 合并');
+  if (config.reviewFlow !== 'pr' && config.mode !== 'lite') throw new Error('本项目未启用 pr 流程，不能等待 PR 合并');
   const waited = waitForCi({ root, pr, requiredChecks: config.requiredChecks, minutes: waitMinutes });
   if (!waited.ok) return { ok: false, problems: waited.lines, notes: [], head: waited.head, ci: waited.st?.ci ?? null };
-  return mergePr({ root, pr, method, expectHead: waited.head });
+  return mergePr({ root, pr, method, expectHead: waited.head, review });
 }
 
 if (isMain(import.meta.url)) {

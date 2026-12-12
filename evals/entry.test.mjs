@@ -240,3 +240,63 @@ test('设计角色的兼任与模型：规则只写在设计总控第 1 节，�
   const pointers = ENTRY.split('\n').filter((l) => l.includes('兼任'));
   assert.ok(pointers.length >= 1 && pointers.every((l) => /总控.{0,60}第 1 节/.test(l)), '入口提到兼任的地方没有指向设计总控第 1 节');
 });
+
+test('第三方版本：声明里的提交号与组件清单一致', () => {
+  const notices = read('THIRD_PARTY_NOTICES.md');
+  const components = fs.readFileSync(path.join(ROOT, 'COMPONENTS.md'), 'utf8');
+  for (const name of ['ponytail', 'agent-skills']) {
+    const commit = components.split('\n').find((l) => l.startsWith(`| ${name} |`)).match(/提交 ([0-9a-f]{7,})/);
+    assert.ok(commit, `COMPONENTS.md 里 ${name} 没有提交号`);
+    const section = notices.split(/^## /m).find((x) => new RegExp(`^\\d+\\. ${name}$`).test(x.split('\n')[0]));
+    assert.ok(section.includes(`提交 ${commit[1]}`), `第三方声明里 ${name} 的提交号不是 ${commit[1]}`);
+  }
+});
+
+test('分流与授权：授权的实质句子、三档路线、L1 短路线与合并入口都没有走样', () => {
+  const line = (key) => ENTRY.split('\n').find((l) => l.includes(key)) || '';
+  // 这几句决定 agent 会不会未经批准动手，逐字钉住
+  assert.ok(line('**先得到批准**').includes('只做只读的事，说明判断和打算怎么做，得到批准后才改文件、提交或安装'), '“先得到批准”一条被改了');
+  assert.ok(line('**先得到批准**').includes('新提出的描述或问句不因“已授权按推荐执行”变成要求'), '没有写明按推荐执行的授权不覆盖新提出的问句');
+  assert.ok(line('**可以直接做**').includes('不改文件也不切换检出的复现'), '只读的范围没有限定为不改文件的复现');
+  assert.ok(!/或已授权按推荐执行时[^。；]*(直接|开始)/.test(ENTRY), '又出现了“已授权按推荐执行就可以直接做”的写法');
+  assert.ok(line('| 复现与定位根因 |').includes('动手改文件（加日志、`git bisect`、写测试）前须按第 1 节获批并开分支'), '修 bug 没有写明改文件前先得到批准');
+  assert.ok(line('实际安装、升级、回滚').includes('须先获用户批准（R2）'), '装或升级套件没有写明先得到批准');
+  assert.ok(line('| 装工程底座与配闸门 |').includes('安装前按 R2/R6 确认目录与授权'), '装工程底座的授权被放宽了');
+  assert.ok(line('**始终单独授权的事项**').includes('按 R2 办，不因路线已开始而省略'), '“始终单独授权”一条被改了');
+  assert.ok(line('没有远程仓库时').includes('由用户决定合并') && line('没有远程仓库时').includes('建远程仓库是外部动作，先得到用户批准'), '没有远程仓库时的合并与建库授权走样了');
+  // 分流表：每一档各自的路线
+  const routing = ENTRY.split(/^## /m).find((s) => s.startsWith('1. 分流'));
+  const route = (kind) => (routing.split('\n').find((l) => l.startsWith(`| **${kind}`)) || '').split('|')[3]?.trim() ?? '';
+  assert.match(route('L1 Quick'), /^第 6 节（开分支 → .*PR 与 CI → 经合并入口合并/);
+  assert.equal(route('L2 Standard'), '常规功能走第 3 节 → 第 4 节；复杂 bug 走第 5 节 → 第 4 节');
+  assert.match(route('L3 Full'), /^第 2 节.*→ 第 4 节/);
+  assert.equal(route('装或升级工程套件'), '第 7 节');
+  // L1 短路线：先开分支，经 PR、CI 与合并入口；合并入口判定须复审的不能靠改档位绕过
+  for (const kind of ['小新增 / 小改动 / 简单 bug', '只改文档']) {
+    const row = ENTRY.split('\n').find((l) => l.startsWith(`| **${kind}** |`)) || '';
+    const steps = row.split('|')[2]?.split('→').map((s) => s.trim()) ?? [];
+    assert.equal(steps[0], '开分支', `“${kind}”没有先开分支`);
+    assert.ok(steps.includes('PR 与 CI') && steps.at(-1) === '经合并入口合并', `“${kind}”没有经 PR、CI 与合并入口`);
+  }
+  assert.ok(ENTRY.includes('不改档位绕过'), 'L1 没有写明合并入口要求复审时不能改档位绕过');
+  // 合并入口：两种模式都不直接 gh pr merge
+  assert.ok(line('| 合并与收工 |').includes('merge.mjs <PR>') && line('| 合并与收工 |').includes('不直接 `gh pr merge`'), '合并与收工没有写明只经 merge.mjs');
+  const block = read('skills/engineering-kit/kit/rules/AGENTS.block.md');
+  assert.ok(block.includes('两种模式都不得直接 `gh pr merge`'), '规则块没有写明两种模式都不得直接合并');
+  assert.ok(block.split('\n').find((l) => l.startsWith('- R7 ')).includes('每个任务从最新主干开分支'), 'R7 又只要求 L2/L3 开分支');
+});
+
+test('模型分档、测试阶段与复审循环：R9 写明分档，入口和方法文档只引用它；strict 复审细则与四个测试阶段都在', () => {
+  const r9 = read('skills/engineering-kit/kit/rules/AGENTS.block.md').split('\n').find((l) => l.startsWith('- R9 '));
+  for (const text of ['复审者不共享作者上下文', '按任务分档', '用户指定的优先', '优先用脚本', '子代理报告不当作完成证据']) assert.ok(r9.includes(text), `R9 缺：${text}`);
+  const review = read(`${ENTRY_DIR}/references/review.md`);
+  assert.ok(review.includes('按 R9 分档') && review.includes('显式指定模型'), 'review.md 第 1 节的模型一段没有引用 R9 分档');
+  const strict = read(`${ENTRY_DIR}/references/strict-review.md`);
+  for (const h of ['### 首轮任务书', '### 修后复核任务书', '## 8. 一轮与修复循环']) assert.ok(strict.includes(h), `strict-review.md 缺“${h}”`);
+  for (const text of ['以本任务书为准', '不按置信度过滤', '数据由主对话原样落盘', '`dispositions`', '反转验证']) assert.ok(strict.includes(text), `strict-review.md 缺：${text}`);
+  for (const cmd of ['accept', '--user-decision', '--kind consistency', 'defer --kind consistency']) assert.ok(strict.includes(cmd), `strict-review.md 缺 ${cmd}`);
+  const proc = read(`${ENTRY_DIR}/references/process.md`);
+  const phases = proc.split('## 测试的四个阶段')[1]?.split(/^## /m)[0] ?? '';
+  for (const row of ['| 开发中 |', '| 首次候选 |', '| 修复后 |', '| 最终提交 |']) assert.ok(phases.includes(row), `process.md 的测试阶段缺 ${row}`);
+  assert.ok(phases.includes('gate.mjs --affected') && phases.includes('CI 全量通过'), '测试阶段缺按影响范围或最终提交的 CI 全量');
+});

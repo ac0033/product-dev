@@ -3,7 +3,7 @@
   "profile": 2,
   "modules": {
     "gate": {
-      "_说明": "mode 控制套件模式：lite（新装默认，轻量高速：开发期功能分支自由推送、关闭编辑钩子与导出注释强拦、免 JSON 复审登记）或 strict（强合规审计：完整推送闸门、JSON 复审登记与 merge.mjs 合并锁；老项目未写 mode 时默认按 strict 兼容）；protectBase 控制是否禁止直推基准分支（不写时 lite 模式与 pr 复审流程默认禁止，strict 下 pre-push 默认允许）。改回 strict 即可一键恢复全套硬闸门。",
+      "_说明": "mode 控制套件模式：lite（新装默认，轻量高速：开发期功能分支自由推送、关闭编辑钩子与导出注释强拦、免 JSON 复审登记；合并仍只经 merge.mjs，核对最终提交 CI 全绿，碰到敏感文件或超过规模阈值时须带 --review 复审结论；lite 下 fullTests 可设为 ci）或 strict（强合规审计：完整推送闸门、JSON 复审登记与 merge.mjs 合并锁；老项目未写 mode 时默认按 strict 兼容）；protectBase 控制是否禁止直推基准分支（不写时 lite 模式与 pr 复审流程默认禁止，strict 下 pre-push 默认允许）。改回 strict 即可一键恢复全套硬闸门。",
       "mode": "lite",
       "base": "auto",
       "protectBase": true,
