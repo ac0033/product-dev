@@ -4,7 +4,7 @@
 
 ### 运行模式（`engineering.config.json` 的 `modules.gate.mode`）
 
-- **`lite`（新装默认，轻量高速）**：三档分流（L1 快改 / L2 常规功能 / L3 完整设计）；开发期功能分支自由推送，仍禁止直推主干；不强制 `export` 注释、手工变异检查与 `ek-review/1` JSON 登记；各档都走短分支 → PR → CI，合并只经 `node scripts/engineering/gate/merge.mjs <PR>`（核对最终提交 CI 全绿，免 JSON 登记；改动碰到敏感文件或超过规模阈值时须带 `--review "<复审者>：<结论>"`，L1 也不例外）。
+- **`lite`（新装默认，轻量高速）**：三档分流（L1 快改 / L2 常规功能 / L3 完整设计）；开发期功能分支自由推送，仍禁止直推主干；不强制 `export` 注释、手工变异检查与 `ek-review/1` JSON 登记；各档都走短分支 → PR → CI，合并只经 `node scripts/engineering/gate/merge.mjs <PR>`（核对最终提交 CI 全绿，免 JSON 登记；改动碰到敏感文件或超过规模阈值时须带 `--review "<复审者>：<结论>" --review-commit <被审提交>`，L1 也不例外）。
 - **`strict`（可选，强合规审计；未写 `mode` 的老项目默认兼容）**：启用完整推送闸门（`gate.mjs` / `verify.mjs`）、`ek-review/1` JSON 登记（`review.mjs`）、`merge.mjs` 合并锁、`post-edit` 实时提醒与轮次收口。把 `modules.gate.mode` 改为 `"strict"` 即可一键切回。
 
 ### 流程地图
@@ -12,9 +12,9 @@
 1. 开工：任何档位动手改文件前都从最新主干新建分支，确认工作区干净（探索与澄清保持只读，不开分支）。
 2. 方案：L1 直接做；L2 先澄清并写简明契约/计划，用户确认一次；L3（新产品或高危架构）按设计总控确认需求与方案后再一次性装底座。
 3. 开发：测试先行（TDD，Red-Green-Refactor）；按最小改动原则逐片提交；`strict` 模式另核对文件头/导出注释与目录白名单。
-4. 测试与闸门：开发中跑受影响测试；准备合并前跑 `node scripts/engineering/gate/gate.mjs` 或由 CI 跑全量（`fullTests: ci` 时全量交给 CI）。
-5. 复审：L1 免独立复审，但合并入口判定须复审的（敏感文件或超过规模阈值）照审；L2/L3 由不共享作者上下文的独立复审者审 diff（契约合规 + 代码质量，高危加安全清单），高、中级问题合并前修完。`strict` 模式按 `reviewFlow`（`pre-push` 或 `pr`）经 `review.mjs` 登记复审数据 JSON。
-6. 推送与合并：禁止直推主干；不绕过失败的测试或 CI。两种模式都不得直接 `gh pr merge`：`lite` 与 `strict` 的 `pr` 流程只经 `node scripts/engineering/gate/merge.mjs <PR>` 合并（`lite` 免复审登记、照样核对 CI）；`strict` 的 `pre-push` 流程按项目约定的入口合并。
+4. 测试与闸门：开发中跑受影响测试；准备合并前跑 `node scripts/engineering/gate/gate.mjs` 或由 CI 跑全量（`fullTests: ci` 时全量交给 CI）。`strict` 模式首次切换到 CI 时的取证路径见 strict-process.md 第 4 节“闸门与首次切换到 CI”。
+5. 复审：L1 免独立复审，但合并入口判定须复审的（敏感文件或超过规模阈值）照审；L2/L3 由不共享作者上下文的独立复审者审 diff（契约合规 + 代码质量，高危加安全清单），高、中级问题合并前修完。`strict` 模式按 `reviewFlow`（`pre-push` 或 `pr`）经 `review.mjs` 登记复审数据 JSON，中高风险另带 `--evidence-checked`。
+6. 推送与合并：禁止直推主干；不绕过失败的测试或 CI。两种模式都不得直接 `gh pr merge`：`lite` 与 `strict` 的 `pr` 流程只经 `node scripts/engineering/gate/merge.mjs <PR>` 合并（`lite` 免复审登记、照样核对 CI）；`strict` 的 `pre-push` 流程按项目约定的入口合并，并等 CI 全部通过（`ciRunner` 为 `none` 的项目没有 CI，无此条，由用户授权合并）。
 7. 收工：按 R10 删分支、清工作树并汇报；踩坑经验可精简记入 `docs/solutions/`（`strict` 模式定期跑 `hygiene.mjs`）。
 
 ### 规则

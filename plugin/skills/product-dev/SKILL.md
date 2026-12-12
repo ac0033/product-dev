@@ -79,7 +79,7 @@ description: 产品开发的唯一入口。用户提出产品或开发相关的�
 | 逐片 TDD 开发 | 先写失败测试、再最小实现、测试转绿后提交 | Red-Green-Refactor；只动任务范围内文件；**独立测试设计子代理仅高危契约可选**（见 [build.md](references/build.md) 第 4 节） | 按 [build.md](references/build.md) 逐片开发；开发中只跑本片相关快测（见 [process.md](references/process.md)“测试的四个阶段”） | 每片有对应测试并通过，提交记录清晰 |
 | 自查与测试/CI | 清零作者侧问题，确认测试与检查全部通过 | 开发期草稿分支可自由推送；不靠跳过测试或改阈值变绿（R4）；**取消默认手工变异检查** | 按 [self-review.md](references/self-review.md) 快速自查；运行 `node scripts/engineering/gate/gate.mjs`（`fullTests: "ci"` 时以 PR 的 CI 全量结果为准）；`git push`、`gh pr create` | 自查清零；闸门或 CI 检查全部通过 |
 | 独立复审 | 由独立上下文审 diff，合并前清零高、中级问题 | `lite` 默认做 **1 次轻量独立复审**（契约合规 + 代码质量，L3 加安全清单），直接审 diff 输出简洁清单，**免 JSON 登记与本地锁**；未改文档免一致性审。`strict` 模式按 [strict-review.md](references/strict-review.md) 走 `ek-review/1` 登记 | 派发 `product-dev:code-reviewer`（[定义](../../agents/code-reviewer.md)）或 `general-purpose`，按 [review.md](references/review.md) 第 2 节轻量任务书执行；`strict` 模式用 `node scripts/engineering/gate/review.mjs` | 复审结论通过（无未修的高、中级问题）；低级项记入后续清单 |
-| 合并与收工 | 经约定入口合并，删分支与临时文件，按需沉淀经验 | 禁止直推主干，不绕过失败检查（R7、R8、R10）；有价值的排错经验可精简记入 `docs/solutions/`（模板 `docs/_templates/solution.md`） | `node scripts/engineering/gate/merge.mjs <PR>`（`lite` 核对 CI 全绿即合并，碰到敏感文件或超过规模阈值时加 `--review "<复审者>：<结论>"`；`strict` 的 `pr` 流程另核对复审登记；`strict` 的 `pre-push` 流程按项目约定入口）；不直接 `gh pr merge`；收工见套件 [process.md](../engineering-kit/references/process.md) 第 7 节 | 合并完成、分支已删、四段汇报已发 |
+| 合并与收工 | 经约定入口合并，删分支与临时文件，按需沉淀经验 | 禁止直推主干，不绕过失败检查（R7、R8、R10）；有价值的排错经验可精简记入 `docs/solutions/`（模板 `docs/_templates/solution.md`） | `node scripts/engineering/gate/merge.mjs <PR>`（`lite` 核对 CI 全绿即合并，碰到敏感文件或超过规模阈值时加 `--review "<复审者>：<结论>" --review-commit <被审提交>`；`strict` 的 `pr` 流程另核对复审登记；`strict` 的 `pre-push` 流程按项目约定入口）；不直接 `gh pr merge`；收工见套件 [process.md](../engineering-kit/references/process.md) 第 7 节 | 合并完成、分支已删、四段汇报已发 |
 | 验收与发布（获授权时） | 预发验证、用户验收与灰度上线各留证据 | 未要求发布时做到合并收工即止；生产发布与回滚必须单独授权（R2、R5） | 见套件 [process.md](../engineering-kit/references/process.md) 第 5 节（模板 `docs/_templates/acceptance-pack.md`） | 验收与发布记录 |
 
 - 开发中遇到意外失败，先按 [debugging.md](references/debugging.md) 定位根因，不盲目猜改。
@@ -97,7 +97,7 @@ description: 产品开发的唯一入口。用户提出产品或开发相关的�
 
 | 场景 | 步骤 | 说明 |
 |---|---|---|
-| **小新增 / 小改动 / 简单 bug** | 开分支 → 读相关代码 → 写测试并修改（TDD）→ 跑相关测试 → 简短自查 → PR 与 CI → 经合并入口合并 | 不写契约、不拆计划、不做方案对比、**默认免独立子代理复审**；超出单模块或触及核心接口/安全时立即提示升级 L2/L3；合并入口发现碰到敏感文件或超过规模阈值时，先复审再带 `--review` 合并，不改档位绕过 |
+| **小新增 / 小改动 / 简单 bug** | 开分支 → 读相关代码 → 写测试并修改（TDD）→ 跑相关测试 → 简短自查 → PR 与 CI → 经合并入口合并 | 不写契约、不拆计划、不做方案对比、**默认免独立子代理复审**；超出单模块或触及核心接口/安全时立即提示升级 L2/L3；合并入口发现碰到敏感文件或超过规模阈值时，先复审再带 `--review` 与 `--review-commit` 合并，不改档位绕过 |
 | **只改文档** | 开分支 → 直接修改 → 检查链接/格式 → PR 与 CI → 经合并入口合并 | 不做独立复审（R7）；涉及规则/技能正文/提示词/可执行原型按代码改动定档 |
 
 *注：项目显式启用 `mode: "strict"` 时，小新增与小改动按 [strict-process.md](../engineering-kit/references/strict-process.md) 第 4 节执行独立复审与登记。*

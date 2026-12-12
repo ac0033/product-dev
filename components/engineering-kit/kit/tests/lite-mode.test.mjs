@@ -174,7 +174,7 @@ test('lite 合并：碰到敏感文件时须带独立复审结论，带了才合
     assert.ok(res.problems.some((p) => p.includes('--review') && p.includes(rel)), res.problems.join('\n'));
     assert.equal(mergeCall(gh), undefined);
     const gh2 = mergedPrGh(ciView(head));
-    const ok = mergePr({ root, pr: '7', gh: gh2, review: 'codex：无高中级问题' });
+    const ok = mergePr({ root, pr: '7', gh: gh2, review: 'codex：无高中级问题', reviewCommit: head });
     assert.equal(ok.ok, true, ok.problems.join('\n'));
     const call = mergeCall(gh2);
     assert.match(call[call.indexOf('--body') + 1], /独立复审：codex：无高中级问题/);
@@ -192,8 +192,41 @@ test('lite 合并：改动文件数或行数超过阈值时须带独立复审结
   }
 });
 
-test('lite 合并：--review 参数解析，空结论报错', () => {
-  assert.equal(parseMergeArgs(['7', '--review', 'sonnet：通过']).review, 'sonnet：通过');
-  assert.throws(() => parseMergeArgs(['7', '--review', ' ']), /--review/);
+test('lite 合并：--review 须写明复审者与通过结论并配 --review-commit，缺值、读到下一个选项、写着不通过都报错', () => {
+  const args = parseMergeArgs(['7', '--review', 'sonnet：通过', '--review-commit', 'abc1234']);
+  assert.equal(args.review, 'sonnet：通过');
+  assert.equal(args.reviewCommit, 'abc1234');
+  for (const bad of [['7', '--review', ' '], ['7', '--review'], ['7', '--review', '--update'], ['7', '--review', '没有冒号'], ['7', '--review', 'codex：不通过'],
+    ['7', '--review', 'codex：通过'], ['7', '--review-commit', 'abc1234'], ['7', '--review', 'codex：通过', '--review-commit', '--update']]) {
+    assert.throws(() => parseMergeArgs(bad), /--review/, bad.join(' '));
+  }
   assert.equal(parseMergeArgs(['7']).review, undefined);
+});
+
+test('lite 合并：复审结论绑定被审提交，之后又有代码提交时不认，只追加文档的可沿用', () => {
+  const { root, head } = litePr({ 'engineering.config.json': JSON.stringify({ base: 'main', mode: 'lite', testCommand: 'node pass.mjs' }) });
+  write(root, 'src/late.ts', 'export const late = 1;\n');
+  commitAll(root, '复审之后又改了代码');
+  const late = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
+  const stale = mergePr({ root, pr: '7', gh: mergedPrGh(ciView(late)), review: 'codex：通过', reviewCommit: head });
+  assert.equal(stale.ok, false);
+  assert.ok(stale.problems.some((p) => p.includes('重新复审')), stale.problems.join('\n'));
+  const missing = mergePr({ root, pr: '7', gh: mergedPrGh(ciView(late)), review: 'codex：通过' });
+  assert.equal(missing.ok, false);
+  write(root, 'docs/note.md', '补充说明\n');
+  commitAll(root, '只加文档');
+  const docs = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
+  const ok = mergePr({ root, pr: '7', gh: mergedPrGh(ciView(docs)), review: 'codex：通过', reviewCommit: late });
+  assert.equal(ok.ok, true, ok.problems.join('\n'));
+});
+
+test('lite 合并：被配置成文档的结构性敏感路径（.github/、规则文件）仍要求复审；rebase 写不进复审结论时拒绝', () => {
+  const { root, head } = litePr({ '.github/PULL_REQUEST_TEMPLATE.md': '模板\n' });
+  const res = mergePr({ root, pr: '7', gh: mergedPrGh(ciView(head)) });
+  assert.equal(res.ok, false, '.github 下的 md 即使匹配 reviewIgnore 也要复审');
+  const gh = mergedPrGh(ciView(head));
+  const rebase = mergePr({ root, pr: '7', gh, method: 'rebase', review: 'codex：通过', reviewCommit: head });
+  assert.equal(rebase.ok, false);
+  assert.ok(rebase.problems.some((p) => p.includes('rebase')), rebase.problems.join('\n'));
+  assert.equal(mergeCall(gh), undefined);
 });

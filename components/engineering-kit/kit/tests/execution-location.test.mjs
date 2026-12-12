@@ -15,20 +15,27 @@ import { mergedPrGh, commitAll, featureRepo, git, reviewData, reviewDataFile, SR
 
 const step = (n) => fs.readFileSync(new URL('../rules/AGENTS.block.md', import.meta.url), 'utf8')
   .split(/\r?\n/).find((line) => line.startsWith(n + '. '));
+/** strict 模式的闸门与首次切换 CI 取证路径：0.13 起从规则块移到 strict-process.md 第 4 节（规则块第 4 步只留指引）。 */
+const strictGate = () => fs.readFileSync(new URL('../../references/strict-process.md', import.meta.url), 'utf8')
+  .split(/\r?\n/).find((line) => line.startsWith('**闸门与首次切换到 CI**'));
 
 test('升级核实 M1：安装到项目的说明给出首次切换 CI 的取证路径', () => {
-  assert.match(step(4), /基准提交/);
-  assert.match(step(4), /旧.*`pr`.*受影响.*本机/);
-  assert.match(step(4), /`pre-push`.*全量.*本机.*云端/);
-  assert.match(step(4), /项目配置.*可用全量记录.*改跑全量/);
-  assert.match(step(4), /实际需要全量.*本机.*云端/);
-  assert.match(step(4), /推送/);
-  assert.match(step(4), /默认只做静态检查.*显式.*--affected.*--full.*写测试记录/);
+  assert.match(step(4), /strict-process\.md 第 4 节“闸门与首次切换到 CI”/, '规则块第 4 步没有指向 strict 的取证路径');
+  const text = strictGate();
+  assert.ok(text, 'strict-process.md 第 4 节缺“闸门与首次切换到 CI”一段');
+  assert.match(text, /基准提交/);
+  assert.match(text, /旧.*`pr`.*受影响.*本机/);
+  assert.match(text, /`pre-push`.*全量.*本机.*云端/);
+  assert.match(text, /项目配置.*可用全量记录.*改跑全量/);
+  assert.match(text, /实际需要全量.*本机.*云端/);
+  assert.match(text, /推送/);
+  assert.match(text, /默认只做静态检查.*显式.*--affected.*--full.*写测试记录/);
 });
 
 test('首轮文档：纯文档合并的目标核对、基准解析与 CI 本机记录', () => {
   const load = (file) => fs.readFileSync(new URL(file, import.meta.url), 'utf8');
-  for (const text of [load('../../references/process.md'), load('../../SKILL.md'), load('../gate/merge.mjs')]) {
+  // pr 流程与合并入口的细则 0.13 起在 strict-process.md（process.md 是 lite 核心版）
+  for (const text of [load('../../references/strict-process.md'), load('../../SKILL.md'), load('../gate/merge.mjs')]) {
     assert.match(text, /只改文档[^。\n]*双审记录/);
     assert.match(text, /基准分支解析失败[^。\n]*报错/);
     assert.match(text, /算不出共同提交[^。\n]*按含代码处理/);
@@ -39,7 +46,7 @@ test('首轮文档：纯文档合并的目标核对、基准解析与 CI 本机�
   const header = load('../gate/merge.mjs').split('import fs')[0];
   assert.match(header, /风险登记文件.*不算文档/);
   assert.match(header, /差异为空.*按含代码处理/);
-  const row = load('../../references/process.md').split('\n').find(line => line.startsWith('| | `ci` |'));
+  const row = load('../../references/strict-process.md').split('\n').find(line => line.startsWith('| | `ci` |'));
   assert.match(row, /默认[^。]*静态检查[^。]*不写测试记录。/);
   assert.match(row, /显式[^。]*--affected[^。]*--full[^。]*写测试记录/);
 });
