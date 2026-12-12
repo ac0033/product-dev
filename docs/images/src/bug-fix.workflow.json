@@ -2,7 +2,7 @@
   "schema_version": 2,
   "diagram_type": "workflow",
   "meta": {
-    "title": "修 bug",
+    "title": "修 bug：简单 bug 走 L1，复杂 bug 走 L2",
     "output": "bug-fix.html",
     "locale": "zh-CN",
     "quality_profile": "showcase",
@@ -24,12 +24,10 @@
   ],
   "mainPath": [
     "repro",
-    "locate",
     "gap",
     "failtest",
-    "minfix",
     "scan",
-    "selfcheck",
+    "wrapup",
     "regress"
   ],
   "nodes": [
@@ -38,73 +36,58 @@
       "lane": "find",
       "col": 0,
       "type": "backend",
-      "label": "稳定复现"
-    },
-    {
-      "id": "locate",
-      "lane": "find",
-      "col": 1,
-      "type": "backend",
-      "label": "定位根因"
+      "label": "复现与定位根因",
+      "sublabel": "只读排查先做；改文件前须获批并开分支"
     },
     {
       "id": "gap",
       "lane": "find",
-      "col": 2,
+      "col": 1,
       "type": "backend",
       "icon": "decision",
-      "label": "是需求缺口?"
+      "label": "是需求缺口？"
     },
     {
       "id": "tofeature",
       "lane": "find",
-      "col": 3,
+      "col": 2,
       "type": "external",
-      "label": "转加功能路线"
+      "label": "转 L2 加功能路线"
     },
     {
       "id": "failtest",
       "lane": "fix",
       "col": 2,
       "type": "backend",
-      "label": "写失败测试"
-    },
-    {
-      "id": "minfix",
-      "lane": "fix",
-      "col": 3,
-      "type": "backend",
-      "label": "最小修复"
+      "label": "失败测试与最小修复",
+      "sublabel": "失败回归测试固定问题，再做最小修复"
     },
     {
       "id": "scan",
       "lane": "fix",
-      "col": 4,
+      "col": 3,
       "type": "backend",
       "label": "查同类与调用方"
     },
     {
-      "id": "selfcheck",
+      "id": "wrapup",
       "lane": "wrap",
-      "col": 4,
+      "col": 3,
       "type": "security",
-      "label": "自查到合并"
+      "label": "自查、复审与合并",
+      "sublabel": "单模块默认免复审；跨模块、敏感、大改动须复审"
     },
     {
       "id": "regress",
       "lane": "wrap",
-      "col": 5,
+      "col": 4,
       "type": "backend",
-      "label": "回归入库"
+      "label": "回归测试入库"
     }
   ],
   "edges": [
     {
       "from": "repro",
-      "to": "locate"
-    },
-    {
-      "from": "locate",
       "to": "gap"
     },
     {
@@ -122,21 +105,17 @@
     },
     {
       "from": "failtest",
-      "to": "minfix"
-    },
-    {
-      "from": "minfix",
       "to": "scan"
     },
     {
       "from": "scan",
-      "to": "selfcheck",
+      "to": "wrapup",
       "route": "drop",
       "fromSide": "bottom",
       "toSide": "top"
     },
     {
-      "from": "selfcheck",
+      "from": "wrapup",
       "to": "regress",
       "variant": "emphasis"
     }

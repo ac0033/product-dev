@@ -2,35 +2,133 @@
   "schema_version": 2,
   "diagram_type": "workflow",
   "meta": {
-    "title": "加功能：从现状到选定方案",
+    "title": "L2 常规功能：只读探索 → 方案确认 → 开分支",
     "output": "feature.html",
     "locale": "zh-CN",
     "quality_profile": "showcase",
     "visual_preset": "classic"
   },
   "lanes": [
-    { "id": "status", "label": "弄清现状" },
-    { "id": "plan", "label": "定方案" }
+    {
+      "id": "status",
+      "label": "只读探索"
+    },
+    {
+      "id": "plan",
+      "label": "定方案"
+    },
+    {
+      "id": "go",
+      "label": "开工"
+    }
   ],
-  "mainPath": ["start", "explore", "clarify", "behavior", "contract", "compare", "choose"],
+  "mainPath": [
+    "explore",
+    "behavior",
+    "contract",
+    "branch",
+    "delivery"
+  ],
   "nodes": [
-    { "id": "start", "lane": "status", "col": 0, "type": "external", "label": "开工检查" },
-    { "id": "explore", "lane": "status", "col": 1, "type": "backend", "label": "探索代码库" },
-    { "id": "clarify", "lane": "status", "col": 2, "type": "backend", "label": "澄清问题" },
-    { "id": "behavior", "lane": "status", "col": 3, "type": "backend", "icon": "decision", "label": "改产品行为?" },
-    { "id": "revise", "lane": "plan", "col": 2, "type": "frontend", "label": "回设计段修订" },
-    { "id": "contract", "lane": "plan", "col": 3, "type": "backend", "label": "功能契约" },
-    { "id": "compare", "lane": "plan", "col": 4, "type": "backend", "label": "方案对比", "sublabel": "三种取向各出一份蓝图" },
-    { "id": "choose", "lane": "plan", "col": 5, "type": "external", "label": "用户选定方案" }
+    {
+      "id": "explore",
+      "lane": "status",
+      "col": 0,
+      "type": "backend",
+      "label": "探索与澄清",
+      "sublabel": "只读、不开分支；问题一次问完，推荐项放第一"
+    },
+    {
+      "id": "behavior",
+      "lane": "status",
+      "col": 1,
+      "type": "backend",
+      "icon": "decision",
+      "label": "改变已有 PRD 行为？"
+    },
+    {
+      "id": "revise",
+      "lane": "plan",
+      "col": 1,
+      "type": "frontend",
+      "label": "先交设计总控修订"
+    },
+    {
+      "id": "contract",
+      "lane": "plan",
+      "col": 2,
+      "type": "backend",
+      "label": "精简契约与方案确认",
+      "sublabel": "验收标准 + 1 推荐 + 1 备选，用户确认一次"
+    },
+    {
+      "id": "arch",
+      "lane": "plan",
+      "col": 3,
+      "type": "external",
+      "label": "重大不可逆架构变更",
+      "sublabel": "才按需派 code-architect"
+    },
+    {
+      "id": "branch",
+      "lane": "go",
+      "col": 3,
+      "type": "backend",
+      "label": "开工建分支",
+      "sublabel": "git fetch 后从最新主干 git switch -c"
+    },
+    {
+      "id": "delivery",
+      "lane": "go",
+      "col": 4,
+      "type": "security",
+      "label": "交付段",
+      "sublabel": "任务拆解 → TDD → 自查与 CI → 复审 → 合并"
+    }
   ],
   "edges": [
-    { "from": "start", "to": "explore" },
-    { "from": "explore", "to": "clarify" },
-    { "from": "clarify", "to": "behavior" },
-    { "from": "behavior", "to": "contract", "label": "否" },
-    { "from": "behavior", "to": "revise", "label": "是" },
-    { "from": "revise", "to": "contract" },
-    { "from": "contract", "to": "compare" },
-    { "from": "compare", "to": "choose", "variant": "emphasis" }
+    {
+      "from": "explore",
+      "to": "behavior"
+    },
+    {
+      "from": "behavior",
+      "to": "contract",
+      "label": "否",
+      "route": "drop",
+      "fromSide": "bottom",
+      "toSide": "top"
+    },
+    {
+      "from": "behavior",
+      "to": "revise",
+      "label": "是",
+      "route": "drop",
+      "fromSide": "bottom",
+      "toSide": "top"
+    },
+    {
+      "from": "revise",
+      "to": "contract"
+    },
+    {
+      "from": "contract",
+      "to": "arch",
+      "label": "仅此时",
+      "variant": "dashed"
+    },
+    {
+      "from": "contract",
+      "to": "branch",
+      "label": "确认后",
+      "route": "drop",
+      "fromSide": "bottom",
+      "toSide": "top"
+    },
+    {
+      "from": "branch",
+      "to": "delivery",
+      "variant": "emphasis"
+    }
   ]
 }
