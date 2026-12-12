@@ -14,7 +14,7 @@ import { baseProtected, normalizeConfig, toFlat, toProfile } from '../gate/confi
 import { checkComments } from '../gate/check-comments.mjs';
 import { verify, verifyPush } from '../gate/verify.mjs';
 import { mergePr, mergeWithUpdate, parseMergeArgs } from '../gate/merge.mjs';
-import { ciView, commitAll, featureRepo, greenCheck, mergedPrGh, write } from './helpers.mjs';
+import { ciView, commitAll, featureRepo, git as repoGit, greenCheck, heldLocks, mergedPrGh, tmpDir, write } from './helpers.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOOK_PRE_BASH = path.join(HERE, '..', 'hooks', 'pre-bash.mjs');
@@ -307,6 +307,77 @@ test('lite 合并：复审之后改了被配置成文档的结构性敏感文件
   const res = mergePr({ root, pr: '7', gh: mergedPrGh(ciView(late)), review: 'codex：通过', reviewCommit: head });
   assert.equal(res.ok, false);
   assert.ok(res.problems.some((p) => p.includes('重新复审')), res.problems.join('\n'));
+});
+
+/**
+ * 排队合并的夹具：lite 的 PR 仓库加一个本地 bare 远端（main 与 refs/pull/7/head）。
+ * behind 为真时远端主干再前进一步，PR 落后：没有更新前的核对，排队入口就会去调 update-branch。
+ */
+function liteQueuedPr({ files = { 'src/feature.ts': 'export const feature = 1;\n' }, config = {}, behind = false } = {}) {
+  const { root, head } = litePr(files, config);
+  const remote = tmpDir('ekit-lite-bare-');
+  repoGit(remote, ['init', '--bare', '-q', '-b', 'main']);
+  repoGit(root, ['remote', 'add', 'origin', remote]);
+  repoGit(root, ['push', '-q', 'origin', 'main', 'feat:refs/pull/7/head']);
+  if (behind) {
+    repoGit(root, ['switch', '-q', 'main']);
+    write(root, 'upstream.txt', '主干前进\n');
+    commitAll(root, '主干前进');
+    repoGit(root, ['push', '-q', 'origin', 'main']);
+    repoGit(root, ['switch', '-q', 'feat']);
+  }
+  return { root, head, remote };
+}
+/** 在 PR 分支上再提交一次并推到远端的 PR 引用，返回新的最终提交。 */
+function pushLater(root, rel, text, msg) {
+  write(root, rel, text);
+  commitAll(root, msg);
+  repoGit(root, ['push', '-q', 'origin', 'feat:refs/pull/7/head', '--force']);
+  return repoGit(root, ['rev-parse', 'HEAD']).trim();
+}
+
+test('lite 排队合并：复审结论绑不上当前 PR 头时，在更新远端、调用 gh merge 之前就失败，不产生推送或合并', () => {
+  const stale = (root) => ({ headNow: pushLater(root, 'src/late.ts', 'export const late = 1;\n', '复审之后又改了代码'), why: /重新复审/ });
+  const sensitiveDoc = (root) => ({ headNow: pushLater(root, '.github/PULL_REQUEST_TEMPLATE.md', '复审之后改的模板\n', '改 .github 下的 md'), why: /重新复审/ });
+  const cases = [
+    ['被审提交本地找不到', () => ({ headNow: null, why: /本地找不到被审提交/, reviewCommit: 'a'.repeat(40) }), {}],
+    ['被审提交之后有代码改动', stale, {}],
+    ['被审提交之后改了 .github 下被配置成文档的 md', sensitiveDoc, { reviewIgnore: ['**/*.md'] }],
+  ];
+  for (const [label, later, config] of cases) {
+    const { root, head, remote } = liteQueuedPr({ behind: true, config });
+    const { headNow, why, reviewCommit = head } = later(root);
+    const remoteHead = repoGit(remote, ['rev-parse', 'refs/pull/7/head']).trim();
+    const remoteMain = repoGit(remote, ['rev-parse', 'refs/heads/main']).trim();
+    const gh = mergedPrGh(ciView(headNow ?? head));
+    const res = mergeWithUpdate({ root, pr: '7', gh, review: 'codex：通过', reviewCommit });
+    assert.equal(res.ok, false, label);
+    const text = res.problems.join('\n');
+    assert.match(text, /（排队更新之前核对）/, `${label}：${text}`);
+    assert.match(text, why, `${label}：${text}`);
+    // 只读了 PR 状态：没有 update-branch、评论或合并请求
+    assert.ok(gh.calls.every((a) => a[0] === 'pr' && a[1] === 'view'), `${label}：${JSON.stringify(gh.calls)}`);
+    // 远端的 PR 引用和主干原样不动，临时引用与队列锁都已清理
+    assert.equal(repoGit(remote, ['rev-parse', 'refs/pull/7/head']).trim(), remoteHead, label);
+    assert.equal(repoGit(remote, ['rev-parse', 'refs/heads/main']).trim(), remoteMain, label);
+    assert.equal(repoGit(root, ['for-each-ref', 'refs/engineering-gate/merge-queue']).trim(), '', `${label}：临时引用未清理`);
+    assert.deepEqual(heldLocks(root), [], label);
+  }
+});
+
+test('lite 排队合并：复审结论能绑定当前 PR 头（被审提交就是最终提交，或之后只追加文档）时继续往下走并合并', () => {
+  for (const later of [false, true]) {
+    const { root, head } = liteQueuedPr();
+    const headNow = later ? pushLater(root, 'docs/note.md', '补充说明\n', '只加文档') : head;
+    const gh = mergedPrGh(ciView(headNow));
+    const res = mergeWithUpdate({ root, pr: '7', gh, review: 'codex：通过', reviewCommit: head });
+    assert.equal(res.ok, true, res.problems.join('\n'));
+    const merge = mergeCall(gh);
+    assert.ok(merge && merge.includes(headNow), '绑定通过后才发出合并请求，并绑定最终提交');
+    const comment = gh.calls.find((a) => a[0] === 'pr' && a[1] === 'comment');
+    assert.match(comment[comment.indexOf('--body') + 1], new RegExp(`独立复审：codex：通过（被审提交 ${head}）`));
+    assert.ok(gh.calls.indexOf(comment) < gh.calls.indexOf(merge), '复审留痕先于合并请求');
+  }
 });
 
 test('hooks：拒绝直接合并时的提示给出成对的 --review 与 --review-commit', () => {
