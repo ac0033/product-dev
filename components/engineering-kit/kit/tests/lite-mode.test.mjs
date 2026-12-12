@@ -136,8 +136,8 @@ test('config：lite 的合并入口核对 CI，fullTests 为 ci 时不必改成 
 });
 
 /** lite 模式的 PR 仓库：功能分支在 main 上加 files 里的改动并提交，返回仓库与最终提交。 */
-function litePr(files) {
-  const root = featureRepo({ mode: 'lite' });
+function litePr(files, baseConfig = {}) {
+  const root = featureRepo({ mode: 'lite', ...baseConfig });
   for (const [rel, text] of Object.entries(files)) write(root, rel, text);
   commitAll(root, 'lite 改动');
   const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
@@ -174,10 +174,10 @@ test('lite 合并：碰到敏感文件时须带独立复审结论，带了才合
     assert.ok(res.problems.some((p) => p.includes('--review') && p.includes(rel)), res.problems.join('\n'));
     assert.equal(mergeCall(gh), undefined);
     const gh2 = mergedPrGh(ciView(head));
-    const ok = mergePr({ root, pr: '7', gh: gh2, review: 'codex：无高中级问题', reviewCommit: head });
+    const ok = mergePr({ root, pr: '7', gh: gh2, review: 'codex：通过，无高中级问题', reviewCommit: head });
     assert.equal(ok.ok, true, ok.problems.join('\n'));
     const call = mergeCall(gh2);
-    assert.match(call[call.indexOf('--body') + 1], /独立复审：codex：无高中级问题/);
+    assert.match(call[call.indexOf('--body') + 1], /独立复审：codex：通过，无高中级问题/);
   }
 });
 
@@ -229,4 +229,48 @@ test('lite 合并：被配置成文档的结构性敏感路径（.github/、规�
   assert.equal(rebase.ok, false);
   assert.ok(rebase.problems.some((p) => p.includes('rebase')), rebase.problems.join('\n'));
   assert.equal(mergeCall(gh), undefined);
+});
+
+test('config：commentMode 默认随模式（lite 关、strict 开）；新装模板只改 mode 即恢复注释检查；strict 下 fullTests ci 配 pre-push 报错时给出切换指引', () => {
+  const tpl = JSON.parse(fs.readFileSync(new URL('../templates/engineering.config.json', import.meta.url), 'utf8'));
+  assert.equal(tpl.rules.commentMode, undefined, '模板不写死 commentMode，免得切到 strict 后仍关着');
+  assert.equal(normalizeConfig(tpl).commentMode, 'off');
+  const strict = structuredClone(tpl);
+  strict.modules.gate.mode = 'strict';
+  assert.equal(normalizeConfig(strict).commentMode, 'header+exports');
+  assert.equal(normalizeConfig({ mode: 'lite' }).commentMode, 'off');
+  assert.equal(normalizeConfig({ mode: 'lite', commentMode: 'header' }).commentMode, 'header', '显式写了就按写的');
+  assert.equal(toProfile(normalizeConfig({ mode: 'lite' })).rules.commentMode, undefined, '写回新格式时不把 lite 的默认值固化');
+  const ci = structuredClone(tpl);
+  Object.assign(ci.modules.gate, { mode: 'strict', fullTests: 'ci', ciRunner: 'github-hosted', reviewFlow: 'pre-push' });
+  assert.throws(() => normalizeConfig(ci), /从 lite 切到 strict/);
+});
+
+test('lite 合并：复审结论只认显式“通过”，待定、未完成、停止合并等都拒绝', () => {
+  for (const ok of ['codex：通过', 'codex：通过，无高中级问题', 'sonnet: pass']) assert.equal(parseMergeArgs(['7', '--review', ok, '--review-commit', 'abc']).review, ok);
+  for (const bad of ['codex：待复核', 'codex：未完成', 'codex：暂停合并', 'codex：有中级问题', 'codex：通过？待定']) {
+    assert.throws(() => parseMergeArgs(['7', '--review', bad, '--review-commit', 'abc']), /--review/, bad);
+  }
+});
+
+test('lite 合并：带复审的 rebase 在参数解析时就拒绝，不去更新 PR', () => {
+  assert.throws(() => parseMergeArgs(['7', '--update', '--method', 'rebase', '--review', 'codex：通过', '--review-commit', 'abc']), /rebase/);
+});
+
+test('lite 合并：复审之后改了被配置成文档的结构性敏感文件，不沿用旧结论', () => {
+  // 基准上的配置把所有 md 都当文档：.github 下的 md 按配置算文档，按结构性敏感路径仍要复审
+  const { root, head } = litePr({ 'src/feature.ts': 'export const feature = 1;\n' }, { reviewIgnore: ['**/*.md'] });
+  write(root, '.github/PULL_REQUEST_TEMPLATE.md', '复审之后改的模板\n');
+  commitAll(root, '改 .github 下的 md');
+  const late = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
+  const res = mergePr({ root, pr: '7', gh: mergedPrGh(ciView(late)), review: 'codex：通过', reviewCommit: head });
+  assert.equal(res.ok, false);
+  assert.ok(res.problems.some((p) => p.includes('重新复审')), res.problems.join('\n'));
+});
+
+test('hooks：拒绝直接合并时的提示给出成对的 --review 与 --review-commit', () => {
+  const { dir } = makeLiteRepo('lite');
+  const res = spawnSync(process.execPath, [HOOK_PRE_BASH], { input: JSON.stringify({ cwd: dir, tool_name: 'Bash', tool_input: { command: 'gh pr merge 12' } }), encoding: 'utf8' });
+  assert.equal(res.status, 2);
+  assert.match(res.stderr, /--review "[^"]*" --review-commit/);
 });

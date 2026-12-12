@@ -13,9 +13,9 @@
 // --wait-ci 在 PR 锁外等 CI；--update 核对抓取的仓库和目标分支、绑定预期头更新，按每轮抓取的主干策略等 CI，
 // 队列只显示已识别的 GitHub 仓库名，地址无法解析时记录未核验的原因。队列最多三轮；最终在 PR 锁内复核队列已确认的目标分支与提交。
 // lite 模式（modules.gate.mode 为 lite）同样只经这里合并：CI、打开状态、目标分支与最终提交的核对不变，免双审记录与收口；
-// 改动碰到敏感文件（LITE_REVIEW_GLOBS）或非文档改动超过 LITE_MAX_FILES 个文件、LITE_MAX_LINES 行时，须带 --review "<复审者>：<结论>"，
+// 改动碰到敏感文件（LITE_REVIEW_GLOBS）或非文档改动超过 LITE_MAX_FILES 个文件、LITE_MAX_LINES 行时，须带 --review "<复审者>：通过[，说明]"，
 // 结论写进合并提交说明；算不出改动范围时按需要复审处理。
-// 用法：node scripts/engineering/gate/merge.mjs <PR> [--method squash|merge|rebase] [--wait-ci[=分钟]] [--update] [--review "<复审者>：<结论>" --review-commit <被审提交>]
+// 用法：node scripts/engineering/gate/merge.mjs <PR> [--method squash|merge|rebase] [--wait-ci[=分钟]] [--update] [--review "<复审者>：通过[，说明]" --review-commit <被审提交>]
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { checkPrClosure, readLog } from './review.mjs';
@@ -84,12 +84,15 @@ export function liteReviewNeed(root, config, head) {
 }
 
 /**
- * 复审结论的格式：“<复审者>：<结论>”，两边都不能为空，结论不能写着不通过。不合格时抛错（命令行与函数调用同一口径）。
+ * 复审结论的格式：“<复审者>：通过[，说明]”。结论须以显式的“通过”（或 pass）开头，之后只能是标点隔开的说明；
+ * 待定、未完成、不通过、停止合并等一律拒绝，说明里带疑问或待定字样也拒绝。不合格时抛错（命令行与函数调用同一口径）。
  */
 export function checkReview(text) {
   const m = /^([^：:]+)[：:]\s*(\S[\s\S]*)$/.exec(String(text ?? '').trim());
-  if (!m || !m[1].trim()) throw new Error('--review 须写成 "<复审者>：<结论>"，例如 --review "codex：无高中级问题"');
-  if (/不通过|未通过|\bfail/i.test(m[2])) throw new Error('--review 的结论是不通过：修完高、中级问题并重新复审后再合并');
+  if (!m || !m[1].trim()) throw new Error('--review 须写成 "<复审者>：通过[，说明]"，例如 --review "codex：通过，无高中级问题"');
+  const verdict = m[2].trim();
+  const passed = /^(通过|pass(ed)?)(?=$|[，,。；;：:\s])/i.test(verdict) && !/[？?]|待定|待复核|未完成|不通过|未通过|暂停|停止|\bfail/i.test(verdict);
+  if (!passed) throw new Error(`--review 的结论须以“通过”开头且不带待定字样（当前“${verdict}”）：复审未通过或未完成的，修完高、中级问题并重新复审后再合并`);
   return String(text).trim();
 }
 
@@ -105,6 +108,11 @@ function bindReview(root, config, reviewCommit, head) {
   if (sha === head) return { sha, note: null };
   const chain = reuseChain(root, sha, head, config, { allowDocs: true });
   if (!chain.ok) return { problem: `复审结论针对提交 ${sha.slice(0, 12)}，PR 最终提交是 ${String(head).slice(0, 12)}，之间有代码改动，需对新提交重新复审（${chain.why}）` };
+  // reuseChain 按项目的 reviewIgnore 认文档；lite 的结构性敏感路径即使被配置成文档也要复审，沿用时同一口径
+  const later = git(root, ['log', '--first-parent', '--no-merges', '--format=', '--name-only', '-z', `${sha}..${head}`]);
+  if (!later.ok) return { problem: `读不出 ${sha.slice(0, 12)}..${String(head).slice(0, 12)} 的改动文件，按须重新复审处理` };
+  const touched = later.out.split('\0').map((f) => f.trim()).filter((f) => f && matchesAny(f, STRUCTURAL_GLOBS));
+  if (touched.length) return { problem: `复审之后又改了敏感文件（${touched.join('、')}），需对新提交重新复审` };
   return { sha, note: reuseNote('复审', sha, head, chain.steps) };
 }
 
@@ -198,7 +206,7 @@ function mergeLocked(root, no, gh, config, method, expectHead, expectBaseRef, re
   if (scope.why) notes.push(scope.why);
   if (lite) {
     const { reasons } = liteReviewNeed(root, config, st.head);
-    if (reasons.length && !review) problems.push(`轻量模式下本次改动须先独立复审，再带 --review "<复审者>：<结论>" --review-commit <被审提交> 合并：${reasons.join('；')}`);
+    if (reasons.length && !review) problems.push(`轻量模式下本次改动须先独立复审，再带 --review "<复审者>：通过[，说明]" --review-commit <被审提交> 合并：${reasons.join('；')}`);
     if (review) {
       if (method === 'rebase') problems.push('rebase 合并写不进合并提交说明，复审结论无处留痕：改用 --method squash 或 merge');
       const bound = bindReview(root, config, reviewCommit, st.head);
@@ -318,6 +326,8 @@ export function parseMergeArgs(argv) {
     else pr = arg;
   }
   if ((review === undefined) !== (reviewCommit === undefined)) throw new Error('--review 与 --review-commit 须一起给：结论要绑定被审提交');
+  // 在 --update 更新远端分支之前就拒绝：rebase 合并写不进复审结论（锁内另有同样的复核）
+  if (review !== undefined && method === 'rebase') throw new Error('带 --review 时不能用 rebase 合并（写不进合并提交说明，复审结论无处留痕）：改用 --method squash 或 merge');
   // 只在给了复审结论时带上这两项：返回形状对旧调用方保持不变
   return { pr: prNumber(pr), method, waitMinutes: minutes ?? (update ? CI_WAIT_DEFAULT_MINUTES : null), update, ...(review === undefined ? {} : { review, reviewCommit }) };
 }

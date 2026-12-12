@@ -133,7 +133,8 @@ test('双模式自洽：lite 默认与 strict 可选文档齐全，默认配置�
   }
   const tpl = JSON.parse(read('skills/engineering-kit/kit/templates/engineering.config.json'));
   assert.equal(tpl.modules.gate.mode, 'lite', '新装模板应默认 mode: lite');
-  assert.equal(tpl.rules.commentMode, 'off', '新装模板应默认 commentMode: off');
+  // commentMode 不写死在模板里：默认随模式（lite 关、strict 开），切到 strict 时注释检查自动恢复
+  assert.equal(tpl.rules.commentMode, undefined, '新装模板不应写死 commentMode');
   assert.equal(DEFAULTS.mode, 'strict', '未写 mode 的老项目配置默认兼容 strict');
 });
 
@@ -299,4 +300,23 @@ test('模型分档、测试阶段与复审循环：R9 写明分档，入口和�
   const phases = proc.split('## 测试的四个阶段')[1]?.split(/^## /m)[0] ?? '';
   for (const row of ['| 开发中 |', '| 首次候选 |', '| 修复后 |', '| 最终提交 |']) assert.ok(phases.includes(row), `process.md 的测试阶段缺 ${row}`);
   assert.ok(phases.includes('gate.mjs --affected') && phases.includes('CI 全量通过'), '测试阶段缺按影响范围或最终提交的 CI 全量');
+});
+
+test('复审细则交叉引用与交付顺序：strict 任务书指向 strict-review.md，lite 任务书固定被审提交，入口保留未装套件分支与显式建分支', () => {
+  const strictReview = read('skills/product-dev/references/strict-review.md');
+  assert.ok(!strictReview.includes('{review.md 的绝对路径}'), 'strict 任务书不能指向轻量版 review.md');
+  assert.match(strictReview, /\{strict-review\.md 的绝对路径\}/);
+  for (const f of ['skills/engineering-kit/references/strict-process.md', 'skills/engineering-kit/SKILL.md']) {
+    assert.ok(!/(?<!strict-)review\.md`? 第 \d 节/.test(read(f)), `${f} 里按节号引用的复审细则须指向 strict-review.md`);
+  }
+  const review = read('skills/product-dev/references/review.md');
+  assert.match(review, /被审提交完整哈希/);
+  assert.match(review, /差异文件/);
+  assert.match(review, /实际审查的提交/);
+  assert.ok(!review.includes('...HEAD`'), '轻量任务书不能让复审者审会变动的 HEAD');
+  const skill = read(`${ENTRY_DIR}/SKILL.md`);
+  assert.match(skill, /已有项目没装工程套件：不自动装/);
+  assert.match(skill, /git switch -c <分支> origin\/<主干>/);
+  assert.match(skill, /`strict` 的 `pre-push` 流程例外：推送前须先完成下一步的独立复审并登记/);
+  assert.match(skill, /--review "<复审者>：通过\[，说明\]" --review-commit <被审提交>/);
 });

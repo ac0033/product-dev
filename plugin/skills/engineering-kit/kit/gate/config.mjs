@@ -192,7 +192,7 @@ function checkExecution(eff) {
   if (eff.session !== null && !SESSIONS.includes(eff.session)) throw new Error(`${env}.session 只能是 ${SESSIONS.join(' 或 ')}，或不写（当前 ${JSON.stringify(eff.session)}）`);
   if (eff.parallel !== null && !PARALLEL_MODES.includes(eff.parallel)) throw new Error(`${env}.parallel 只能是 ${PARALLEL_MODES.join(' 或 ')}，或不写（当前 ${JSON.stringify(eff.parallel)}）`);
   if (eff.fullTests === 'ci') {
-    if (eff.reviewFlow !== 'pr' && eff.mode !== 'lite') throw new Error(`${where}.fullTests 为 ci 须搭配 pr 流程（reviewFlow: "pr"）或 lite 模式：只有这两者的合并入口核对 CI 全部通过，strict 的 pre-push 流程不核对 CI`);
+    if (eff.reviewFlow !== 'pr' && eff.mode !== 'lite') throw new Error(`${where}.fullTests 为 ci 须搭配 pr 流程（reviewFlow: "pr"）或 lite 模式：只有这两者的合并入口核对 CI 全部通过，strict 的 pre-push 流程不核对 CI；从 lite 切到 strict 时，同时把 reviewFlow 改成 "pr"，或把 fullTests 改回 "local"`);
     if (eff.ciRunner !== 'github-hosted' && eff.ciRunner !== 'self-hosted') {
       throw new Error(`${where}.fullTests 为 ci 须声明 ciRunner 为 github-hosted 或 self-hosted（当前 ${JSON.stringify(eff.ciRunner)}）`);
     }
@@ -262,6 +262,15 @@ function pick(obj, key, where) {
   return obj[key];
 }
 
+/**
+ * 注释检查模式的默认值随运行模式：lite 默认关闭（off），strict 默认 header+exports；显式写了就按写的。
+ * 这样新装项目从 lite 切到 strict 只改 mode，注释检查就恢复，不会残留 lite 的关闭设置。
+ */
+function commentModeOf(obj, mode, where) {
+  if (Object.hasOwn(obj, 'commentMode') && obj.commentMode !== undefined) return pick(obj, 'commentMode', where);
+  return mode === 'lite' ? 'off' : DEFAULTS.commentMode;
+}
+
 /** 展开两种结构（取值校验由 normalizeConfig 统一做）。 */
 function expand(raw) {
   if (!isObject(raw)) throw new Error('engineering.config.json 必须是 JSON 对象');
@@ -272,6 +281,7 @@ function expand(raw) {
     return {
       ...DEFAULTS,
       ...raw,
+      commentMode: commentModeOf(raw, pick(raw, 'mode', ''), ''),
       layout: { ...LAYOUT_DEFAULTS, ...(prof.layout || {}), sourceGlobs: pick(raw, 'sourceGlobs', ''), testGlobs: pick(raw, 'testGlobs', '') },
       hygiene: { ...HYGIENE_DEFAULTS, ...(prof.hygiene || {}) },
     };
@@ -317,7 +327,7 @@ function expand(raw) {
     sourceGlobs: pick(layout, 'sourceGlobs', 'layout'),
     testGlobs: pick(layout, 'testGlobs', 'layout'),
     reviewIgnore: pick(rules, 'reviewIgnore', 'rules'),
-    commentMode: pick(rules, 'commentMode', 'rules'),
+    commentMode: commentModeOf(rules, pick(gate, 'mode', 'modules.gate'), 'rules'),
     layout: lay,
     hygiene: hyg,
   };
@@ -360,7 +370,8 @@ export function toProfile(flat, { keepZeroMinChars = false } = {}) {
     },
     layout: { sourceGlobs, testGlobs, stages, topLevelAllowed },
     hygiene: { ...f.hygiene },
-    rules: { reviewIgnore: f.reviewIgnore, commentMode: f.commentMode },
+    // lite 的默认值（off）不写回，免得切到 strict 后注释检查仍关着
+    rules: { reviewIgnore: f.reviewIgnore, ...(f.mode === 'lite' && f.commentMode === 'off' ? {} : { commentMode: f.commentMode }) },
   };
 }
 
